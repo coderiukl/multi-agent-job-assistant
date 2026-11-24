@@ -44,10 +44,14 @@ from app.services.job_search import HybridJobSearchService  # noqa: E402
 from evals.evaluators import (  # noqa: E402
     forbidden_jobs_absent,
     hit_at_k,
+    hit_at_k_dedup,
     mrr_at_k,
+    mrr_at_k_dedup,
     ndcg_at_k,
+    ndcg_at_k_dedup,
     precision_at_k,
     recall_at_k,
+    recall_at_k_dedup,
 )
 from evals.run_local_evaluation import call_evaluator, load_jsonl  # noqa: E402
 from evals.runtime import (  # noqa: E402
@@ -70,9 +74,20 @@ EVALUATORS = [
     hit_at_k,
     mrr_at_k,
     ndcg_at_k,
+    recall_at_k_dedup,
+    hit_at_k_dedup,
+    mrr_at_k_dedup,
+    ndcg_at_k_dedup,
     forbidden_jobs_absent,
 ]
-TEST_METRICS = ("ndcg_at_k", "mrr_at_k", "recall_at_k", "hit_at_k")
+TEST_METRICS = (
+    "ndcg_at_k",
+    "mrr_at_k",
+    "recall_at_k",
+    "hit_at_k",
+    "ndcg_at_k_dedup",
+    "mrr_at_k_dedup",
+)
 
 _current_plan: contextvars.ContextVar[JobSearchPlan] = contextvars.ContextVar(
     "current_plan"
@@ -302,17 +317,23 @@ def print_tables(summary: dict[str, Any]) -> None:
         print(f"\n### {level} (top-{PAGE_SIZE})\n")
         print(
             "| variant | nDCG | MRR | Recall | Hit | Prec "
-            "| dNDCG vs dense (p) | p50 s |"
+            "| dNDCG vs dense (p) | nDCG dedup | MRR dedup | Hit dedup "
+            "| dNDCG dedup (p) | p50 s |"
         )
-        print("|---|---|---|---|---|---|---|---|")
+        print("|---|---|---|---|---|---|---|---|---|---|---|---|")
+
+        def delta(entry: dict[str, Any], metric: str) -> str:
+            vs = entry.get("vs_dense", {}).get(metric)
+            return f"{vs['delta']:+.4f} ({vs['p_value']:.3f})" if vs else "-"
+
         for name, entry in variants.items():
             m = entry["mean"]
-            vs = entry.get("vs_dense", {}).get("ndcg_at_k")
-            delta = f"{vs['delta']:+.4f} ({vs['p_value']:.3f})" if vs else "-"
             print(
                 f"| {name} | {m['ndcg_at_k']:.4f} | {m['mrr_at_k']:.4f} | "
                 f"{m['recall_at_k']:.4f} | {m['hit_at_k']:.4f} | "
-                f"{m['precision_at_k']:.4f} | {delta} | "
+                f"{m['precision_at_k']:.4f} | {delta(entry, 'ndcg_at_k')} | "
+                f"{m['ndcg_at_k_dedup']:.4f} | {m['mrr_at_k_dedup']:.4f} | "
+                f"{m['hit_at_k_dedup']:.4f} | {delta(entry, 'ndcg_at_k_dedup')} | "
                 f"{entry['latency_p50_seconds']:.3f} |"
             )
 

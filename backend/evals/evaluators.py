@@ -337,6 +337,99 @@ def ndcg_at_k(
     }
 
 
+# Dedup-aware variants: a result that shares the deduplication key of a judged
+# job (reference_outputs.equivalent_job_ids, see evals/add_equivalent_job_ids.py)
+# counts as that judged job, because the user sees the same posting. Each judged
+# job is credited once, at its first position; later copies score 0 there.
+
+
+def _canonical_result_ids(
+    outputs: dict[str, Any],
+    reference_outputs: dict[str, Any],
+) -> list[str | None]:
+    alias = {
+        equivalent: judged
+        for judged, equivalents in reference_outputs.get("equivalent_job_ids", {}).items()
+        for equivalent in equivalents
+    }
+    seen: set[str] = set()
+    canonical: list[str | None] = []
+    for job_id in _result_job_ids(outputs):
+        mapped = alias.get(job_id, job_id)
+        canonical.append(None if mapped in seen else mapped)
+        seen.add(mapped)
+    return canonical
+
+
+def recall_at_k_dedup(
+    outputs: dict[str, Any],
+    reference_outputs: dict[str, Any],
+) -> dict[str, Any]:
+    relevant = set(reference_outputs.get("relevant_job_ids", []))
+    if not relevant:
+        return {"key": "recall_at_k_dedup", "score": 1.0}
+    retrieved = set(_canonical_result_ids(outputs, reference_outputs))
+    return {
+        "key": "recall_at_k_dedup",
+        "score": len(relevant.intersection(retrieved)) / len(relevant),
+    }
+
+
+def hit_at_k_dedup(
+    outputs: dict[str, Any],
+    reference_outputs: dict[str, Any],
+) -> dict[str, Any]:
+    relevant = set(reference_outputs.get("relevant_job_ids", []))
+    if not relevant:
+        return {"key": "hit_at_k_dedup", "score": 1.0}
+    retrieved = set(_canonical_result_ids(outputs, reference_outputs))
+    return _score("hit_at_k_dedup", bool(relevant.intersection(retrieved)))
+
+
+def mrr_at_k_dedup(
+    outputs: dict[str, Any],
+    reference_outputs: dict[str, Any],
+) -> dict[str, Any]:
+    relevant = set(reference_outputs.get("relevant_job_ids", []))
+    if not relevant:
+        return {"key": "mrr_at_k_dedup", "score": 1.0}
+    for index, job_id in enumerate(
+        _canonical_result_ids(outputs, reference_outputs), start=1
+    ):
+        if job_id in relevant:
+            return {"key": "mrr_at_k_dedup", "score": 1.0 / index}
+    return {"key": "mrr_at_k_dedup", "score": 0.0}
+
+
+def ndcg_at_k_dedup(
+    outputs: dict[str, Any],
+    reference_outputs: dict[str, Any],
+) -> dict[str, Any]:
+    relevance = reference_outputs.get("relevance_by_job_id", {})
+    if not relevance:
+        return {"key": "ndcg_at_k_dedup", "score": 1.0}
+    retrieved = _canonical_result_ids(outputs, reference_outputs)
+    if not retrieved:
+        return {"key": "ndcg_at_k_dedup", "score": 0.0}
+
+    dcg = sum(
+        (2 ** float(relevance.get(job_id, 0)) - 1) / math.log2(index + 2)
+        for index, job_id in enumerate(retrieved)
+        if job_id is not None
+    )
+    # Ideal ranking over the judged jobs only: equivalents never add gain.
+    ideal_gains = sorted(
+        (float(value) for value in relevance.values()), reverse=True
+    )[: len(retrieved)]
+    ideal_dcg = sum(
+        (2**gain - 1) / math.log2(index + 2) for index, gain in enumerate(ideal_gains)
+    )
+    return {
+        "key": "ndcg_at_k_dedup",
+        "score": dcg / ideal_dcg if ideal_dcg else 0.0,
+    }
+
+
 def duplicate_free(outputs: dict[str, Any]) -> dict[str, Any]:
     job_ids = _result_job_ids(outputs)
 
@@ -359,7 +452,20 @@ def forbidden_jobs_absent(
     )
 
 
-def unknown_seniority_after_known(outputs: dict[str, Any]) -> dict[str, Any]:
+def unknown_seniority_after_known(
+    inputs: dict[str, Any],
+    outputs: dict[str, Any],
+) -> dict[str, Any]:
+    """With a requested seniority filter, 'unknown' levels must follow known ones.
+
+    Without that filter the service ranks purely by relevance (an unknown level
+    is missing data, not a mismatch), so the order is not constrained. Levels
+    the LLM plan infers from the query text are not visible here, so only the
+    explicit request filter enables the check.
+    """
+    if not (inputs.get("filters") or {}).get("seniority_levels"):
+        return _score("unknown_seniority_after_known", True)
+
     levels = [
         item.get("job", {}).get(
             "seniority_level",
@@ -644,6 +750,10 @@ JOB_SEARCH_RETRIEVAL_EVALUATORS = [
     hit_at_k,
     mrr_at_k,
     ndcg_at_k,
+    recall_at_k_dedup,
+    hit_at_k_dedup,
+    mrr_at_k_dedup,
+    ndcg_at_k_dedup,
     duplicate_free,
     forbidden_jobs_absent,
     unknown_seniority_after_known,
