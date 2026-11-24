@@ -25,6 +25,10 @@ def get_intent_analyzer() -> ConversationIntentAnalyzer:
     return ConversationIntentAnalyzer(llm=get_chat_model())
 
 def get_git_sha() -> str:
+    # The backend image has no git binary and no .git directory, so runs inside
+    # the container pass the commit explicitly: docker exec -e EVAL_GIT_SHA=...
+    if override := os.environ.get("EVAL_GIT_SHA", "").strip():
+        return override
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],

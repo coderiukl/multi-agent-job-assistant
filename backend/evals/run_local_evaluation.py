@@ -145,6 +145,9 @@ async def evaluate_example(
 
     try:
         async with semaphore:
+            # Start timing once a slot is free, so latency excludes queueing
+            # behind other examples (--max-concurrency).
+            started = perf_counter()
             outputs = await target(inputs)
 
         if not isinstance(outputs, dict):
