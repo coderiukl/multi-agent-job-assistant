@@ -14,7 +14,6 @@ from app.schemas.job_search import (
     JobSearchRequest,
     JobSearchResult,
     JobSearchScore,
-    JobSearchSort,
     JobSearchStrategy,
     JobVectorSearchHit,
 )
@@ -164,7 +163,7 @@ class HybridJobSearchService:
 
         sorted_hits = self._sort_hits(
             hits=deduplicated_hits,
-            sort=plan.sort,
+            plan=plan,
         )
 
         total = len(sorted_hits)
@@ -574,9 +573,13 @@ class HybridJobSearchService:
 
     @classmethod
     def _sort_hits(
-        cls, *, hits: list[JobSearchHit], sort: JobSearchSort
+        cls, *, hits: list[JobSearchHit], plan: JobSearchPlan
     ) -> list[JobSearchHit]:
-        return sort_job_search_hits(hits, sort)
+        return sort_job_search_hits(
+            hits,
+            plan.sort,
+            prioritize_known_seniority=bool(plan.filters.seniority_levels),
+        )
 
     @staticmethod
     def _paginate_hits(
