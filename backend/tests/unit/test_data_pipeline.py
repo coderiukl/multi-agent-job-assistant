@@ -282,12 +282,12 @@ async def test_raw_04_reprocessing_maps_normalizes_and_counts_failures(http_clie
 # Query side
 # --------------------------------------------------------------------------
 def test_query_01_planner_skill_filter_is_canonicalized():
-    from app.agents.job_search_agent import JobSearchAgent
+    from app.services.job_search_query_analyzer import JobSearchQueryAnalyzer
 
     plan = JobSearchPlan(original_query="q", semantic_query="sales react jobs",
                          keywords=["jobs"],
                          filters=JobSearchFilters(skills=["reactjs", "Sales"]))
-    result = JobSearchAgent._apply_request_constraints(
+    result = JobSearchQueryAnalyzer._apply_request_constraints(
         request=JobSearchRequest(query="q"), plan=plan)
     assert result.filters.skills == ["React"]
     assert result.keywords == ["jobs", "Sales"]

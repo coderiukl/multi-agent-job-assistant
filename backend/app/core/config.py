@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     job_matching_request_timeout_seconds: float = Field(default=75.0, gt=0, le=600)
     job_matching_workflow_timeout_seconds: float = Field(default=180.0, gt=0, le=900)
     job_matching_cache_size: int = Field(default=256, ge=0, le=10_000)
+    # Agentic job search: the LLM reviews the results and may search again.
+    job_search_agent_enabled: bool = True
+    job_search_agent_max_searches: int = Field(default=3, ge=1, le=5)
 
     openai_api_key: str | None = Field(default=None, repr=False)
     openai_base_url: str | None = Field(default=None, repr=False)

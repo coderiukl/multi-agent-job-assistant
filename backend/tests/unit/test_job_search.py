@@ -1,6 +1,6 @@
-"""Job Search Agent / hybrid retrieval tests (Phase 2B).
+"""Query analyzer / hybrid retrieval tests (Phase 2B).
 
-HybridJobSearchService runs for real; the query-understanding LLM agent, the
+HybridJobSearchService runs for real; the query-understanding LLM, the
 PostgreSQL repository and the Qdrant index are fakes with controllable output.
 """
 
@@ -9,7 +9,6 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from app.agents.job_search_agent import JobSearchAgent
 from app.core.exceptions import ExternalServiceException, StorageException
 from app.schemas.job import SeniorityLevel
 from app.schemas.job_search import (
@@ -21,6 +20,7 @@ from app.schemas.job_search import (
     JobVectorSearchHit,
 )
 from app.services.job_search import HybridJobSearchService
+from app.services.job_search_query_analyzer import JobSearchQueryAnalyzer
 from tests.conftest import make_job
 
 
@@ -67,8 +67,12 @@ class FakeVectors:
 
 
 def build(planner=None, repo=None, vectors=None) -> HybridJobSearchService:
-    return HybridJobSearchService(agent=planner or FakePlanner(), repository=repo or FakeRepository(),
-                                  vector_index=vectors or FakeVectors(), candidate_limit=100)
+    return HybridJobSearchService(
+        query_analyzer=planner or FakePlanner(),
+        repository=repo or FakeRepository(),
+        vector_index=vectors or FakeVectors(),
+        candidate_limit=100,
+    )
 
 
 def request(query="Python Backend Intern HCM", **kwargs) -> JobSearchRequest:
@@ -217,7 +221,7 @@ def test_srch_13_explicit_filters_override_llm_inference():
     inferred = JobSearchPlan(original_query="python", semantic_query="python",
                              filters=JobSearchFilters(locations=["Hồ Chí Minh"],
                                                       skills=["Python"]))
-    plan = JobSearchAgent._apply_request_constraints(request=explicit, plan=inferred)
+    plan = JobSearchQueryAnalyzer._apply_request_constraints(request=explicit, plan=inferred)
     assert plan.filters.locations == ["Hà Nội"]
     assert plan.filters.skills == ["Python"]
 

@@ -36,6 +36,7 @@ from app.services.cv_ingestion import CVIngestionService
 from app.services.cv_processing import CVProcessingService
 from app.services.job_matching import JobMatchingService
 from app.services.job_search import HybridJobSearchService
+from app.services.job_search_query_analyzer import JobSearchQueryAnalyzer
 from app.services.pdf import (
     NativePdfTextExtractor,
     PdfInspector,
@@ -217,8 +218,8 @@ def get_job_vector_index() -> QdrantJobVectorIndex:
 
 
 @lru_cache
-def get_job_search_agent() -> JobSearchAgent:
-    return JobSearchAgent(
+def get_job_search_query_analyzer() -> JobSearchQueryAnalyzer:
+    return JobSearchQueryAnalyzer(
         llm=get_chat_model(),
         settings=get_settings(),
     )
@@ -227,7 +228,7 @@ def get_job_search_agent() -> JobSearchAgent:
 @lru_cache
 def get_job_search_service() -> HybridJobSearchService:
     return HybridJobSearchService(
-        agent=get_job_search_agent(),
+        query_analyzer=get_job_search_query_analyzer(),
         repository=get_job_search_repository(),
         vector_index=get_job_vector_index(),
         candidate_limit=100,
@@ -238,6 +239,24 @@ JobSearchServiceDependency = Annotated[
     HybridJobSearchService,
     Depends(get_job_search_service),
 ]
+
+
+@lru_cache
+def get_job_search_agent() -> JobSearchAgent | None:
+    """The agentic search loop for chat workflows; None when disabled.
+
+    The REST /jobs/search endpoint keeps using the deterministic service, so
+    its pagination stays stable.
+    """
+    settings = get_settings()
+    if not settings.job_search_agent_enabled:
+        return None
+
+    return JobSearchAgent(
+        llm=get_chat_model(),
+        search_service=get_job_search_service(),
+        max_searches=settings.job_search_agent_max_searches,
+    )
 
 
 async def close_job_search_resources() -> None:
@@ -263,8 +282,9 @@ async def close_job_search_resources() -> None:
     get_cover_letter_service.cache_clear()
     get_cover_letter_agent.cache_clear()
 
-    get_job_search_service.cache_clear()
     get_job_search_agent.cache_clear()
+    get_job_search_service.cache_clear()
+    get_job_search_query_analyzer.cache_clear()
 
     get_job_matching_service.cache_clear()
     get_job_matching_agent.cache_clear()
@@ -325,6 +345,7 @@ def get_conversation_graph() -> CompiledStateGraph:
         workflow_matching_timeout_seconds=(
             get_settings().job_matching_workflow_timeout_seconds
         ),
+        job_search_agent=get_job_search_agent(),
     )
 
     return build_conversation_graph(

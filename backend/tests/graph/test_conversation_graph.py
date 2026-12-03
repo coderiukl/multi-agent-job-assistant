@@ -657,3 +657,66 @@ async def test_orc_27_history_endpoint_returns_turns(harness: GraphHarness):
     history = await harness.service.get_history(harness.thread_id)
     assert [m.role for m in history.messages] == ["user", "assistant"]
     assert history.latest_result["route"] == "small_talk"
+
+
+# --------------------------------------------------------------------------
+# Agentic job search: the LLM reviews results and may search again
+# --------------------------------------------------------------------------
+async def test_orc_agent_refined_search_is_disclosed_to_the_user():
+    """The agent re-searched: the reply says so and the trace is returned."""
+    from tests.conftest import ScriptedToolLLM, ai_tool_calls, tool_call
+
+    llm = ScriptedToolLLM(
+        [
+            ai_tool_calls(
+                tool_call(
+                    "SearchJobs",
+                    call_id="s1",
+                    query="Python backend intern",
+                    rationale="Không có việc ở Hồ Chí Minh.",
+                    locations=[],
+                )
+            ),
+            ai_tool_calls(
+                tool_call(
+                    "FinishSearch",
+                    call_id="f1",
+                    attempt=2,
+                    reason="Tôi đã bỏ giới hạn địa điểm.",
+                )
+            ),
+        ]
+    )
+    harness = GraphHarness(search_agent_llm=llm)
+    harness.analyzer.on("tìm việc", intent(I.JOB_SEARCH, patch=SEARCH_PATCH))
+
+    response = await harness.send("Tìm việc Python Backend Intern tại TP.HCM.")
+
+    assert response.status == ConversationStatus.COMPLETED
+    assert [r.query for r, _ in harness.job_search.requests][1] == (
+        "Python backend intern"
+    )
+    assert harness.job_search.requests[1][0].filters.locations == []
+    assert response.job_search_trace is not None
+    assert response.job_search_trace.selected_attempt == 2
+    assert "tự điều chỉnh" in response.assistant_message
+    assert "Tôi đã bỏ giới hạn địa điểm." in response.assistant_message
+    state = await harness.state()
+    assert state["job_search_trace"].selected_attempt == 2
+
+
+async def test_orc_agent_accepting_first_search_adds_no_note():
+    """The agent kept the original search: no refinement note is shown."""
+    from tests.conftest import ScriptedToolLLM, ai_tool_calls, tool_call
+
+    llm = ScriptedToolLLM(
+        [ai_tool_calls(tool_call("FinishSearch", attempt=1, reason="Phù hợp."))]
+    )
+    harness = GraphHarness(search_agent_llm=llm)
+    harness.analyzer.on("tìm việc", intent(I.JOB_SEARCH, patch=SEARCH_PATCH))
+
+    response = await harness.send("Tìm việc Python Backend Intern tại TP.HCM.")
+
+    assert len(harness.job_search.requests) == 1
+    assert response.job_search_trace.selected_attempt == 1
+    assert "tự điều chỉnh" not in response.assistant_message
