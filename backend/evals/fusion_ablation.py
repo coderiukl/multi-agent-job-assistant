@@ -95,7 +95,7 @@ _current_plan: contextvars.ContextVar[JobSearchPlan] = contextvars.ContextVar(
 
 
 class CachedPlanAgent:
-    """Stands in for JobSearchAgent: returns the plan set for the running task."""
+    """Stands in for JobSearchQueryAnalyzer: returns the plan set for the running task."""
 
     async def analyze(
         self, request: JobSearchRequest, *, context: JobSearchContext | None = None
@@ -131,7 +131,7 @@ async def load_or_create_plans(
     if PLANS_CACHE.exists() and not refresh:
         cached = json.loads(PLANS_CACHE.read_text(encoding="utf-8"))
 
-    agent = get_job_search_agent()
+    agent = get_job_search_query_analyzer()
     semaphore = asyncio.Semaphore(max_concurrency)
     missing = [
         (case_id(example, index), example)
@@ -357,7 +357,7 @@ async def async_main() -> None:
 
     base_service = get_job_search_service()
     service = HybridJobSearchService(
-        agent=CachedPlanAgent(),  # type: ignore[arg-type]
+        query_analyzer=CachedPlanAgent(),  # type: ignore[arg-type]
         repository=base_service._repository,
         vector_index=base_service._vector_index,
         candidate_limit=base_service._candidate_limit,

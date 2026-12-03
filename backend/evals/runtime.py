@@ -5,7 +5,7 @@ from functools import lru_cache
 from app.api.dependencies import (
     get_chat_model,
     get_job_matching_service,
-    get_job_search_agent,
+    get_job_search_query_analyzer,
     get_job_search_service,
 )
 from app.core.config import get_settings
@@ -56,6 +56,6 @@ __all__ = [
     "eval_metadata",
     "get_intent_analyzer",
     "get_job_matching_service",
-    "get_job_search_agent",
+    "get_job_search_query_analyzer",
     "get_job_search_service",
 ]

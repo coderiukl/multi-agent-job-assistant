@@ -13,6 +13,7 @@ from app.schemas.cv_analysis import CVAnalysisResult
 from app.schemas.human_review import HumanReviewRequest
 from app.schemas.job_matching import JobMatchingResult
 from app.schemas.job_search import JobSearchResult
+from app.schemas.job_search_agent import JobSearchAgentTrace
 from app.schemas.workflow import (
     MatchingExecutionSummary,
     WorkflowJobMatch,
@@ -93,6 +94,7 @@ class ConversationResponseData(BaseModel):
     missing_inputs: list[RequiredInput] = Field(default_factory=list)
 
     job_search_result: JobSearchResult | None = None
+    job_search_trace: JobSearchAgentTrace | None = None
     job_matching_result: JobMatchingResult | None = None
     cv_analysis_result: CVAnalysisResult | None = None
     career_advice_result: CareerAdviceResult | None = None

@@ -385,12 +385,48 @@ class FakeJobMatchingService:
         return make_match_result(self.scores.get(job_id, 72.0), job_id=job_id)
 
 
+class ScriptedToolLLM:
+    """Tool-calling chat model stand-in that replays scripted responses.
+
+    A response that is an exception is raised instead of returned.
+    """
+
+    def __init__(self, responses: list[Any]) -> None:
+        self.responses = list(responses)
+        self.calls: list[list[Any]] = []
+        self.bound_tools: list[Any] = []
+
+    def bind_tools(self, tools: list[Any], **_: Any) -> ScriptedToolLLM:
+        self.bound_tools = list(tools)
+        return self
+
+    async def ainvoke(self, messages: list[Any], *_: Any, **__: Any) -> Any:
+        self.calls.append(list(messages))
+        response = self.responses.pop(0)
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+def tool_call(name: str, call_id: str = "call-1", **args: Any) -> dict[str, Any]:
+    return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
+
+
+def ai_tool_calls(*calls: dict[str, Any]) -> Any:
+    from langchain_core.messages import AIMessage
+
+    return AIMessage(content="", tool_calls=list(calls))
+
+
 class GraphHarness:
     """Builds the real graph + ConversationService around fake agents."""
 
-    def __init__(self, *, workflow_timeout: float = 5.0) -> None:
+    def __init__(
+        self, *, workflow_timeout: float = 5.0, search_agent_llm: Any = None
+    ) -> None:
         from langgraph.checkpoint.memory import InMemorySaver
 
+        from app.agents.job_search_agent import JobSearchAgent
         from app.graphs.conversation import ConversationNodes, build_conversation_graph
         from app.services.conversation import ConversationService
 
@@ -402,6 +438,12 @@ class GraphHarness:
         self.job_search = FakeJobSearchService()
         self.job_matching = FakeJobMatchingService()
         self.checkpointer = InMemorySaver()
+        # A scripted tool-calling LLM turns on the agentic job search loop.
+        self.job_search_agent = (
+            JobSearchAgent(llm=search_agent_llm, search_service=self.job_search)
+            if search_agent_llm is not None
+            else None
+        )
         nodes = ConversationNodes(
             analyzer=self.analyzer,
             cv_repository=self.cv_repository,
@@ -411,6 +453,7 @@ class GraphHarness:
             job_search_service=self.job_search,
             job_matching_service=self.job_matching,
             workflow_matching_timeout_seconds=workflow_timeout,
+            job_search_agent=self.job_search_agent,
         )
         self.graph = build_conversation_graph(nodes, checkpointer=self.checkpointer)
         self.service = ConversationService(graph=self.graph)

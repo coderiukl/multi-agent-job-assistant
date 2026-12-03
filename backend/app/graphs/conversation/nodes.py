@@ -7,6 +7,7 @@ from typing import Any
 from langchain_core.messages import AIMessage
 from langgraph.types import interrupt
 
+from app.agents.job_search_agent import JobSearchAgent
 from app.core.exceptions import AppException, ResourceNotFoundException
 from app.graphs.conversation.planning import (
     collect_missing_initial_inputs,
@@ -46,6 +47,7 @@ from app.schemas.job_matching import (
     MatchRecommendation,
 )
 from app.schemas.job_search import JobSearchFilters, JobSearchRequest, JobSearchResult
+from app.schemas.job_search_agent import JobSearchAgentTrace
 from app.schemas.workflow import (
     MatchingExecutionSummary,
     WorkflowExecutionStatus,
@@ -95,6 +97,7 @@ class ConversationNodes:
         job_search_service: HybridJobSearchService,
         job_matching_service: JobMatchingService,
         workflow_matching_timeout_seconds: float = 180.0,
+        job_search_agent: JobSearchAgent | None = None,
     ) -> None:
         self._analyzer = analyzer
         self._cv_repository = cv_repository
@@ -104,6 +107,9 @@ class ConversationNodes:
         self._job_search_service = job_search_service
         self._job_matching_service = job_matching_service
         self._workflow_matching_timeout_seconds = workflow_matching_timeout_seconds
+        # When set, workflow job search runs as an agentic loop that may
+        # re-search; otherwise it is a single deterministic search.
+        self._job_search_agent = job_search_agent
 
     async def resolve_context(self, state: ConversationState) -> dict[str, Any]:
         cv_id = state.get("cv_id")
@@ -669,7 +675,16 @@ class ConversationNodes:
 
         search_context = build_job_search_context(state.get("cv_profile"))
 
-        result = await self._job_search_service.search(request, context=search_context)
+        trace: JobSearchAgentTrace | None = None
+
+        if self._job_search_agent is not None:
+            outcome = await self._job_search_agent.run(request, context=search_context)
+            result = outcome.result
+            trace = outcome.trace
+        else:
+            result = await self._job_search_service.search(
+                request, context=search_context
+            )
 
         updated_workflow = advance_workflow(
             workflow,
@@ -682,11 +697,13 @@ class ConversationNodes:
                 "query": request.query,
                 "returned_items": len(result.items),
                 "next_step": updated_workflow.current_step.value,
+                "agent_attempts": len(trace.attempts) if trace else 1,
             },
         )
 
         return {
             "job_search_result": result,
+            "job_search_trace": trace,
             "workflow": updated_workflow,
             # Remember what was just found for follow-up turns (BUG-005). An
             # empty search clears it: "the job just found" no longer exists.
@@ -866,6 +883,12 @@ class ConversationNodes:
 
         if cv_analysis is not None:
             response_sections.append(self._build_cv_analysis_message(cv_analysis))
+
+        refinement_note = self._build_search_refinement_note(
+            state.get("job_search_trace")
+        )
+        if refinement_note and (matches or search_result is not None):
+            response_sections.append(refinement_note)
 
         if matches:
             response_sections.append(
@@ -1258,6 +1281,27 @@ class ConversationNodes:
         return "Bạn có thể cung cấp thêm thông tin về yêu cầu không?"
 
     @staticmethod
+    def _build_search_refinement_note(
+        trace: JobSearchAgentTrace | dict[str, Any] | None,
+    ) -> str | None:
+        """Tell the user when the agent replaced their search (transparency)."""
+        if trace is None:
+            return None
+
+        trace = JobSearchAgentTrace.model_validate(trace)
+        if not trace.refined:
+            return None
+
+        selected = trace.attempts[trace.selected_attempt - 1]
+        note = (
+            "Kết quả tìm kiếm ban đầu chưa sát yêu cầu nên tôi đã tự điều chỉnh "
+            f'và tìm lại với truy vấn "{selected.query}".'
+        )
+        if trace.decision_reason:
+            note += f" {trace.decision_reason}"
+        return note
+
+    @staticmethod
     def _build_job_search_message(result: JobSearchResult, *, used_cv: bool) -> str:
         returned_count = len(result.items)
 
@@ -1373,6 +1417,7 @@ class ConversationNodes:
             "career_advice_result": None,
             "cover_letter_result": None,
             "job_search_result": None,
+            "job_search_trace": None,
             "job_matching_result": None,
             "workflow_job_matches": [],
             "workflow_job_match_outcomes": [],
