@@ -109,9 +109,19 @@ def build_job_location_search_terms(value: str) -> list[str]:
 
 
 def build_job_deduplication_key(job: NormalizedJob) -> str:
-    normalized_title = normalize_deduplication_text(job.title)
-    normalized_company = normalize_deduplication_text(job.company)
-    normalized_location = normalize_job_location(job.location)
+    return build_deduplication_key_from_parts(
+        title=job.title,
+        company=job.company,
+        location=job.location,
+    )
+
+
+def build_deduplication_key_from_parts(
+    *, title: str, company: str, location: str | None
+) -> str:
+    normalized_title = normalize_deduplication_text(title)
+    normalized_company = normalize_deduplication_text(company)
+    normalized_location = normalize_job_location(location)
 
     return "|".join(
         [

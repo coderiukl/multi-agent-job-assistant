@@ -18,6 +18,7 @@ from app.schemas.human_review import HumanReviewDecision, HumanReviewRequest
 from app.schemas.job import NormalizedJob
 from app.schemas.job_matching import JobMatchingResult, JobMatchTarget
 from app.schemas.job_search import JobSearchResult
+from app.schemas.job_search_agent import JobSearchAgentTrace
 from app.schemas.workflow import (
     MatchingExecutionSummary,
     WorkflowJobMatch,
@@ -69,6 +70,8 @@ class ConversationState(TypedDict, total=False):
     cv_analysis_result: CVAnalysisResult | None
     career_advice_result: CareerAdviceResult | None
     job_search_result: JobSearchResult | None
+    # How the job search agent reached job_search_result (attempts, choice).
+    job_search_trace: JobSearchAgentTrace | None
     job_matching_result: JobMatchingResult | None
     workflow_job_matches: list[WorkflowJobMatch]
     workflow_job_match_outcomes: list[WorkflowJobMatchOutcome]

@@ -1,6 +1,6 @@
-"""Job Search Agent / hybrid retrieval tests (Phase 2B).
+"""Query analyzer / hybrid retrieval tests (Phase 2B).
 
-HybridJobSearchService runs for real; the query-understanding LLM agent, the
+HybridJobSearchService runs for real; the query-understanding LLM, the
 PostgreSQL repository and the Qdrant index are fakes with controllable output.
 """
 
@@ -9,7 +9,6 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
-from app.agents.job_search_agent import JobSearchAgent
 from app.core.exceptions import ExternalServiceException, StorageException
 from app.schemas.job import SeniorityLevel
 from app.schemas.job_search import (
@@ -21,6 +20,7 @@ from app.schemas.job_search import (
     JobVectorSearchHit,
 )
 from app.services.job_search import HybridJobSearchService
+from app.services.job_search_query_analyzer import JobSearchQueryAnalyzer
 from tests.conftest import make_job
 
 
@@ -67,8 +67,12 @@ class FakeVectors:
 
 
 def build(planner=None, repo=None, vectors=None) -> HybridJobSearchService:
-    return HybridJobSearchService(agent=planner or FakePlanner(), repository=repo or FakeRepository(),
-                                  vector_index=vectors or FakeVectors(), candidate_limit=100)
+    return HybridJobSearchService(
+        query_analyzer=planner or FakePlanner(),
+        repository=repo or FakeRepository(),
+        vector_index=vectors or FakeVectors(),
+        candidate_limit=100,
+    )
 
 
 def request(query="Python Backend Intern HCM", **kwargs) -> JobSearchRequest:
@@ -217,7 +221,7 @@ def test_srch_13_explicit_filters_override_llm_inference():
     inferred = JobSearchPlan(original_query="python", semantic_query="python",
                              filters=JobSearchFilters(locations=["Hồ Chí Minh"],
                                                       skills=["Python"]))
-    plan = JobSearchAgent._apply_request_constraints(request=explicit, plan=inferred)
+    plan = JobSearchQueryAnalyzer._apply_request_constraints(request=explicit, plan=inferred)
     assert plan.filters.locations == ["Hà Nội"]
     assert plan.filters.skills == ["Python"]
 
@@ -240,3 +244,37 @@ async def test_srch_14b_saturated_small_window_still_has_more():
     jobs = [make_job(i, title=f"Python {i}", company=f"C{i}") for i in range(150)]
     first = await build(repo=FakeRepository(jobs)).search(request(page=1, page_size=10))
     assert first.has_more is True
+
+
+def _unknown_strong_vs_known_weak():
+    unknown = make_job(
+        1, title="Python A", company="A", seniority=SeniorityLevel.UNKNOWN
+    )
+    senior = make_job(2, title="Python B", company="B", seniority=SeniorityLevel.SENIOR)
+    vectors = FakeVectors([JobVectorSearchHit(job_id=unknown.job_id, score=0.95),
+                           JobVectorSearchHit(job_id=senior.job_id, score=0.30)])
+    return unknown, senior, vectors
+
+
+@pytest.mark.parametrize("sort", [JobSearchSort.RELEVANCE, JobSearchSort.NEWEST])
+async def test_srch_15_unknown_seniority_not_demoted_without_seniority_filter(sort):
+    """TC-SRCH-15: without a seniority filter an 'unknown' level is missing data,
+    not a mismatch, so a stronger unknown-level job is not pushed below a weaker
+    known-level one (sources that never state a level were ranked last)."""
+    unknown, senior, vectors = _unknown_strong_vs_known_weak()
+    if sort == JobSearchSort.NEWEST:
+        unknown = unknown.model_copy(update={"posted_at": senior.posted_at})
+    service = build(repo=FakeRepository(by_id=[unknown, senior]), vectors=vectors)
+    result = await service.search(request(sort=sort))
+    assert [h.job.job_id for h in result.items] == [unknown.job_id, senior.job_id]
+
+
+async def test_srch_15b_seniority_filter_puts_known_levels_first():
+    """TC-SRCH-15b: with a seniority filter a job that explicitly matches is
+    listed before an 'unknown' one, even when the unknown job scores higher."""
+    unknown, senior, vectors = _unknown_strong_vs_known_weak()
+    filters = JobSearchFilters(seniority_levels=[SeniorityLevel.SENIOR])
+    service = build(planner=FakePlanner(filters=filters),
+                    repo=FakeRepository(by_id=[unknown, senior]), vectors=vectors)
+    result = await service.search(request(filters=filters))
+    assert [h.job.job_id for h in result.items] == [senior.job_id, unknown.job_id]

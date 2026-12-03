@@ -4,7 +4,6 @@ import re
 from datetime import UTC, datetime
 from typing import cast
 
-from app.agents.job_search_agent import JobSearchAgent
 from app.core.exceptions import ExternalServiceException
 from app.repositories.postgres_job_search import PostgresJobSearchRepository
 from app.schemas.job import NormalizedJob, SeniorityLevel, normalize_single_line
@@ -14,11 +13,11 @@ from app.schemas.job_search import (
     JobSearchRequest,
     JobSearchResult,
     JobSearchScore,
-    JobSearchSort,
     JobSearchStrategy,
     JobVectorSearchHit,
 )
 from app.schemas.job_search_context import JobSearchContext
+from app.services.job_search_query_analyzer import JobSearchQueryAnalyzer
 from app.utils.job_deduplication import (
     build_job_deduplication_key,
     normalize_job_location,
@@ -68,7 +67,7 @@ class HybridJobSearchService:
     def __init__(
         self,
         *,
-        agent: JobSearchAgent,
+        query_analyzer: JobSearchQueryAnalyzer,
         repository: PostgresJobSearchRepository,
         vector_index: JobVectorIndex,
         candidate_limit: int = 100,
@@ -78,7 +77,7 @@ class HybridJobSearchService:
                 f"candidate_limit must be between 1 and {MAX_CANDIDATE_LIMIT}."
             )
 
-        self._agent = agent
+        self._query_analyzer = query_analyzer
         self._repository = repository
         self._vector_index = vector_index
         self._candidate_limit = candidate_limit
@@ -87,7 +86,7 @@ class HybridJobSearchService:
         self, request: JobSearchRequest, *, context: JobSearchContext | None = None
     ) -> JobSearchResult:
         try:
-            plan = await self._agent.analyze(request, context=context)
+            plan = await self._query_analyzer.analyze(request, context=context)
         except asyncio.CancelledError:
             raise
         except ExternalServiceException as exc:
@@ -164,7 +163,7 @@ class HybridJobSearchService:
 
         sorted_hits = self._sort_hits(
             hits=deduplicated_hits,
-            sort=plan.sort,
+            plan=plan,
         )
 
         total = len(sorted_hits)
@@ -574,9 +573,13 @@ class HybridJobSearchService:
 
     @classmethod
     def _sort_hits(
-        cls, *, hits: list[JobSearchHit], sort: JobSearchSort
+        cls, *, hits: list[JobSearchHit], plan: JobSearchPlan
     ) -> list[JobSearchHit]:
-        return sort_job_search_hits(hits, sort)
+        return sort_job_search_hits(
+            hits,
+            plan.sort,
+            prioritize_known_seniority=bool(plan.filters.seniority_levels),
+        )
 
     @staticmethod
     def _paginate_hits(
