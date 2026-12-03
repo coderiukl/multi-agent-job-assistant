@@ -5,7 +5,7 @@ from functools import lru_cache
 from app.api.dependencies import (
     get_chat_model,
     get_job_matching_service,
-    get_job_search_agent,
+    get_job_search_query_analyzer,
     get_job_search_service,
 )
 from app.core.config import get_settings
@@ -25,6 +25,10 @@ def get_intent_analyzer() -> ConversationIntentAnalyzer:
     return ConversationIntentAnalyzer(llm=get_chat_model())
 
 def get_git_sha() -> str:
+    # The backend image has no git binary and no .git directory, so runs inside
+    # the container pass the commit explicitly: docker exec -e EVAL_GIT_SHA=...
+    if override := os.environ.get("EVAL_GIT_SHA", "").strip():
+        return override
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -52,6 +56,6 @@ __all__ = [
     "eval_metadata",
     "get_intent_analyzer",
     "get_job_matching_service",
-    "get_job_search_agent",
+    "get_job_search_query_analyzer",
     "get_job_search_service",
 ]

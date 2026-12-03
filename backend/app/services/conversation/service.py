@@ -84,6 +84,7 @@ class ConversationService:
                 career_advice_result=state.get("career_advice_result"),
                 cover_letter_result=state.get("cover_letter_result"),
                 job_search_result=state.get("job_search_result"),
+                job_search_trace=state.get("job_search_trace"),
                 job_matching_result=state.get("job_matching_result"),
                 workflow_job_matches=state.get("workflow_job_matches", []),
                 workflow_job_match_outcomes=state.get(
@@ -419,6 +420,7 @@ class ConversationService:
             "career_advice_result",
             "cover_letter_result",
             "job_search_result",
+            "job_search_trace",
             "job_matching_result",
         ):
             value = state.get(field_name)
@@ -468,6 +470,7 @@ class ConversationService:
                 career_advice_result=state.get("career_advice_result"),
                 cover_letter_result=state.get("cover_letter_result"),
                 job_search_result=state.get("job_search_result"),
+                job_search_trace=state.get("job_search_trace"),
                 job_matching_result=state.get("job_matching_result"),
                 workflow_job_matches=state.get("workflow_job_matches", []),
                 workflow_job_match_outcomes=state.get(
@@ -492,6 +495,7 @@ class ConversationService:
             career_advice_result=state.get("career_advice_result"),
             cover_letter_result=state.get("cover_letter_result"),
             job_search_result=state.get("job_search_result"),
+            job_search_trace=state.get("job_search_trace"),
             job_matching_result=state.get("job_matching_result"),
             workflow_job_matches=state.get("workflow_job_matches", []),
             workflow_job_match_outcomes=state.get("workflow_job_match_outcomes", []),

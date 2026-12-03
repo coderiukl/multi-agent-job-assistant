@@ -98,7 +98,7 @@ Rules:
 """
 
 
-JOB_SEARCH_AGENT_PROMPT = ChatPromptTemplate.from_messages(
+JOB_SEARCH_QUERY_PROMPT = ChatPromptTemplate.from_messages(
     [
         ("system", JOB_SEARCH_QUERY_SYSTEM_PROMPT),
         (

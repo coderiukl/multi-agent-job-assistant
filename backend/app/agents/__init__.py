@@ -7,7 +7,7 @@ from app.agents.cover_letter_agent import CoverLetterAgent
 
 __all__ = [
     "CVParserAgent", 
-    "JobSearchAgent", 
+    "JobSearchAgent",
     "JobMatchingAgent", 
     "CVAnalysisAgent", 
     "CareerAdviceAgent",

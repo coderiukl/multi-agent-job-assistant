@@ -10,7 +10,7 @@ from app.schemas.job_search_context import JobSearchContext
 from evals.runtime import (
     get_intent_analyzer,
     get_job_matching_service,
-    get_job_search_agent,
+    get_job_search_query_analyzer,
     get_job_search_service,
 )
 
@@ -30,7 +30,7 @@ async def intent_analysis_target(inputs: dict[str, Any]) -> dict[str, Any]:
     return result.model_dump(mode="json")
 
 async def job_search_plan_target(inputs: dict[str, Any]) -> dict[str, Any]:
-    agent = get_job_search_agent()
+    agent = get_job_search_query_analyzer()
 
     request = JobSearchRequest.model_validate(
         {
