@@ -56,12 +56,12 @@ from evals.evaluators import (  # noqa: E402
 from evals.run_local_evaluation import call_evaluator, load_jsonl  # noqa: E402
 from evals.runtime import (  # noqa: E402
     eval_metadata,
-    get_job_search_agent,
+    get_job_search_query_analyzer,
     get_job_search_service,
 )
 
 EVALS_DIR = Path(__file__).resolve().parent
-DATASET = EVALS_DIR / "datasets" / "job_search_retrieval.jsonl"
+DATASET = EVALS_DIR / "datasets" / "job_search_retrieval.json"
 REPORTS_DIR = EVALS_DIR / "report"
 PLANS_CACHE = REPORTS_DIR / "fusion-ablation-plans.json"
 
