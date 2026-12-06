@@ -226,6 +226,32 @@ def test_srch_13_explicit_filters_override_llm_inference():
     assert plan.filters.skills == ["Python"]
 
 
+def test_srch_13b_no_inference_keeps_exactly_the_request_filters():
+    """TC-SRCH-13b: with infer_filters=False (the search agent relaxing a
+    filter) the plan adds no filter: a removed location stays removed."""
+    relaxed = JobSearchRequest(
+        query="python", filters=JobSearchFilters(), infer_filters=False
+    )
+    inferred = JobSearchPlan(original_query="python", semantic_query="python dev",
+                             filters=JobSearchFilters(locations=["Đà Nẵng"],
+                                                      skills=["Python"]))
+    plan = JobSearchQueryAnalyzer._apply_request_constraints(
+        request=relaxed, plan=inferred
+    )
+    assert plan.filters.locations == []
+    assert plan.filters.skills == []
+    assert plan.semantic_query == "python dev"
+
+
+async def test_srch_13c_result_reports_the_applied_filters():
+    """TC-SRCH-13c: the result carries the filters the plan applied,
+    including those inferred from the query."""
+    service = build(planner=FakePlanner(filters=JobSearchFilters(locations=["Hà Nội"])),
+                    repo=FakeRepository([make_job(1)]))
+    result = await service.search(request())
+    assert result.applied_filters == JobSearchFilters(locations=["Hà Nội"])
+
+
 async def test_srch_14_has_more_false_beyond_retrieval_window():
     """TC-SRCH-14 (BUG-031 fixed): once the 500-candidate window is exhausted
     no further page can be returned, so has_more is False (no infinite 'load

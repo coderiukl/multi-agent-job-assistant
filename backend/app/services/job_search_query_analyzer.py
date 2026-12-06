@@ -110,7 +110,8 @@ class JobSearchQueryAnalyzer:
         *, request: JobSearchRequest, plan: JobSearchPlan
     ) -> JobSearchPlan:
         explicit = request.filters
-        inferred = plan.filters
+        # Without inference the plan may rewrite the query, not the filters.
+        inferred = plan.filters if request.infer_filters else JobSearchFilters()
 
         # Canonical skill names ("reactjs" -> "React"); job categories the
         # planner put into the skill filter ("Sales") become keywords, as jobs

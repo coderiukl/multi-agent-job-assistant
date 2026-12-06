@@ -47,7 +47,11 @@ LOGGER = logging.getLogger(__name__)
 OBSERVATION_LIMIT = 8
 OBSERVED_SKILLS_LIMIT = 6
 TRACE_TITLES_LIMIT = 5
+# Filters SearchJobs can set; salary can only be removed (remove_salary_filter).
 FILTER_FIELDS = ("locations", "seniority_levels", "work_modes", "skills")
+SALARY_FIELDS = ("salary_min", "salary_max", "salary_currency", "salary_period")
+# Filters shown to the LLM: every constraint that can block a search.
+DISPLAYED_FILTER_FIELDS = FILTER_FIELDS + SALARY_FIELDS
 
 
 class JobSearchExecutor(Protocol):
@@ -178,7 +182,9 @@ class JobSearchAgent:
 
         try:
             action = SearchJobs.model_validate(args)
-            refined_request = self._build_refined_request(request, action)
+            refined_request = self._build_refined_request(
+                request, runs[0].record.filters, action
+            )
         except (ValidationError, ValueError) as exc:
             return f"Invalid SearchJobs arguments: {exc.__class__.__name__}."
 
@@ -230,14 +236,27 @@ class JobSearchAgent:
 
     @staticmethod
     def _build_refined_request(
-        request: JobSearchRequest, action: SearchJobs
+        request: JobSearchRequest,
+        base_filters: JobSearchFilters,
+        action: SearchJobs,
     ) -> JobSearchRequest:
-        filters = request.filters.model_dump()
+        """The agent's search: attempt 1's applied filters with its changes.
+
+        Starting from the filters attempt 1 applied (the user's plus those
+        inferred from the query or CV) and turning inference off makes the
+        agent's filters final: a filter it removes is not inferred back, and
+        one it keeps does not silently disappear.
+        """
+        filters = base_filters.model_dump()
 
         for field_name in FILTER_FIELDS:
             value = getattr(action, field_name)
             if value is not None:
                 filters[field_name] = value
+
+        if action.remove_salary_filter:
+            for field_name in SALARY_FIELDS:
+                filters[field_name] = None
 
         return JobSearchRequest(
             query=action.query,
@@ -245,6 +264,7 @@ class JobSearchAgent:
             sort=request.sort,
             page=request.page,
             page_size=request.page_size,
+            infer_filters=False,
         )
 
     @staticmethod
@@ -266,7 +286,8 @@ class JobSearchAgent:
             record=JobSearchAttempt(
                 attempt=attempt,
                 query=request.query,
-                filters=request.filters,
+                # What the engine applied, so the LLM sees inferred filters too.
+                filters=result.applied_filters or request.filters,
                 rationale=rationale,
                 total=result.total,
                 returned=len(result.items),
@@ -302,8 +323,8 @@ class JobSearchAgent:
     def _format_filters(filters: JobSearchFilters) -> str:
         active = {
             name: value
-            for name in FILTER_FIELDS
-            if (value := getattr(filters, name))
+            for name in DISPLAYED_FILTER_FIELDS
+            if (value := getattr(filters, name)) is not None and value != []
         }
         return json.dumps(active, ensure_ascii=False, default=str) if active else "{}"
 
