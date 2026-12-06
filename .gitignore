@@ -81,3 +81,5 @@ dbt/job_analytics/dbt_packages/
 dbt/job_analytics/logs/
 dbt/.venv/
 dbt/job_analytics/.user.yml
+
+docs/

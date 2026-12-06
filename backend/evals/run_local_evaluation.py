@@ -38,22 +38,22 @@ REPORTS_DIR = EVALS_DIR / "report"
 
 SUITES: dict[str, dict[str, Any]] = {
     "intent": {
-        "dataset": DATASETS_DIR / "intent_analysis.jsonl",
+        "dataset": DATASETS_DIR / "intent_analysis.json",
         "target": intent_analysis_target,
         "evaluators": INTENT_EVALUATORS,
     },
     "search-plan": {
-        "dataset": DATASETS_DIR / "job_search_plan.jsonl",
+        "dataset": DATASETS_DIR / "job_search_plan.json",
         "target": job_search_plan_target,
         "evaluators": JOB_SEARCH_PLAN_EVALUATORS,
     },
     "search-retrieval": {
-        "dataset": DATASETS_DIR / "job_search_retrieval.jsonl",
+        "dataset": DATASETS_DIR / "job_search_retrieval.json",
         "target": job_search_retrieval_target,
         "evaluators": JOB_SEARCH_RETRIEVAL_EVALUATORS,
     },
     "matching": {
-        "dataset": DATASETS_DIR / "job_matching.jsonl",
+        "dataset": DATASETS_DIR / "job_matching.json",
         "target": job_matching_target,
         "evaluators": JOB_MATCHING_EVALUATORS,
     },
@@ -61,36 +61,23 @@ SUITES: dict[str, dict[str, Any]] = {
 
 
 def load_jsonl(path: Path, limit: int | None = None) -> list[dict[str, Any]]:
-    """Load and validate examples from a JSON Lines dataset."""
-    examples: list[dict[str, Any]] = []
+    """Load and validate examples from a JSON array dataset."""
+    try:
+        examples = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
 
-    with path.open(encoding="utf-8") as dataset_file:
-        for line_number, raw_line in enumerate(dataset_file, start=1):
-            if limit is not None and len(examples) >= limit:
-                break
+    if not isinstance(examples, list) or not examples:
+        raise ValueError(f"Dataset must be a non-empty JSON array: {path}")
 
-            line = raw_line.strip()
-            if not line:
-                continue
-
-            try:
-                example = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"Invalid JSON in {path} at line {line_number}: {exc.msg}"
-                ) from exc
-
-            if not isinstance(example, dict):
-                raise ValueError(f"Expected an object in {path} at line {line_number}")
-            if not isinstance(example.get("inputs"), dict):
-                raise ValueError(f"Missing 'inputs' object at {path}:{line_number}")
-            if not isinstance(example.get("outputs"), dict):
-                raise ValueError(f"Missing 'outputs' object at {path}:{line_number}")
-
-            examples.append(example)
-
-    if not examples:
-        raise ValueError(f"Dataset is empty: {path}")
+    examples = examples[:limit] if limit is not None else examples
+    for index, example in enumerate(examples):
+        if not isinstance(example, dict):
+            raise ValueError(f"Expected an object at {path}[{index}]")
+        if not isinstance(example.get("inputs"), dict):
+            raise ValueError(f"Missing 'inputs' object at {path}[{index}]")
+        if not isinstance(example.get("outputs"), dict):
+            raise ValueError(f"Missing 'outputs' object at {path}[{index}]")
 
     return examples
 

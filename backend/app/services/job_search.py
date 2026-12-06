@@ -218,6 +218,7 @@ class HybridJobSearchService:
             retrieved_count=retrieved_count,
             has_more=has_more,
             items=page_items,
+            applied_filters=plan.filters,
         )
 
     @classmethod
