@@ -32,7 +32,7 @@ from sqlalchemy import text
 from app.api.dependencies import get_job_database_engine
 from app.utils.job_deduplication import build_deduplication_key_from_parts
 
-DATASET = Path(__file__).resolve().parent / "datasets" / "job_search_retrieval.jsonl"
+DATASET = Path(__file__).resolve().parent / "datasets" / "job_search_retrieval.json"
 
 
 async def load_keys() -> tuple[dict[str, str], dict[str, list[str]]]:
@@ -60,18 +60,14 @@ async def main() -> None:
     args = parser.parse_args()
 
     key_by_id, ids_by_key = await load_keys()
-    lines = DATASET.read_text(encoding="utf-8").splitlines()
+    examples = json.loads(DATASET.read_text(encoding="utf-8"))
     computed_at = datetime.now(UTC).isoformat(timespec="seconds")
 
-    out_lines: list[str] = []
     examples_with_twins = 0
     judged_with_twins = 0
     missing: list[str] = []
 
-    for line in lines:
-        if not line.strip():
-            continue
-        example = json.loads(line)
+    for example in examples:
         outputs = example["outputs"]
         judged = dict.fromkeys(
             [
@@ -98,15 +94,17 @@ async def main() -> None:
             metadata["equivalents_computed_at"] = computed_at
             examples_with_twins += 1
             judged_with_twins += len(equivalents)
-        out_lines.append(json.dumps(example, ensure_ascii=False, separators=(",", ":")))
 
     print(
-        f"examples={len(out_lines)} with_equivalents={examples_with_twins} "
+        f"examples={len(examples)} with_equivalents={examples_with_twins} "
         f"judged_jobs_with_equivalents={judged_with_twins} "
         f"judged_missing_in_db={len(missing)}"
     )
     if not args.dry_run:
-        DATASET.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+        DATASET.write_text(
+            json.dumps(examples, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
         print(f"Wrote {DATASET}")
 
 

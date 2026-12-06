@@ -10,47 +10,45 @@ from evals.runtime import config_langsmith
 DATASETS = {
     "intent": {
         "name": "job-assistant-intent-v1",
-        "file": "intent_analysis.jsonl",
+        "file": "intent_analysis.json",
         "description": ("Golden dataset for conversation intent analysis."),
     },
     "search-plan": {
         "name": "job-assistant-search-plan-v1",
-        "file": "job_search_plan.jsonl",
+        "file": "job_search_plan.json",
         "description": ("Golden dataset for JobSearchAgent plans."),
     },
     "search-retrieval": {
         "name": "job-assistant-search-retrieval-v1",
-        "file": "job_search_retrieval.jsonl",
+        "file": "job_search_retrieval.json",
         "description": ("Golden dataset for hybrid job search retrieval and ranking."),
     },
     "matching": {
         "name": "job-assistant-matching-v1",
-        "file": "job_matching.jsonl",
+        "file": "job_matching.json",
         "description": ("Synthetic and anonymized CV-job matching dataset."),
     },
 }
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
-    records: list[dict[str, Any]] = []
+    try:
+        records = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON in {path}: {exc}") from exc
 
-    for line_number, line in enumerate(
-        path.read_text(encoding="utf-8").splitlines(),
-        start=1,
-    ):
-        if not line.strip():
-            continue
-
-        try:
-            record = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Invalid JSON at {path}:{line_number}") from exc
-
-        if "inputs" not in record or "outputs" not in record:
-            raise ValueError(f"{path}:{line_number} must contain inputs and outputs.")
-
-        records.append(record)
-
+    if not isinstance(records, list) or not records:
+        raise ValueError(f"Dataset must be a non-empty JSON array: {path}")
+    for index, record in enumerate(records):
+        valid = (
+            isinstance(record, dict)
+            and isinstance(record.get("inputs"), dict)
+            and isinstance(record.get("outputs"), dict)
+        )
+        if not valid:
+            raise ValueError(
+                f"{path}[{index}] must contain inputs and outputs objects."
+            )
     return records
 
 
