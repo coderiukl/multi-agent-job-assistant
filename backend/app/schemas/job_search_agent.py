@@ -22,8 +22,9 @@ class SearchJobs(BaseModel):
         min_length=1,
         max_length=500,
         description=(
-            "Natural-language search query. Leave out any constraint you are "
-            "relaxing, or the query analyzer will infer it again."
+            "Natural-language search query. No filter is inferred from it: "
+            "set filters in the filter fields. Leave out any constraint you "
+            "are relaxing, so it does not steer the ranking."
         ),
     )
     rationale: str = Field(
@@ -36,19 +37,26 @@ class SearchJobs(BaseModel):
     )
     locations: list[str] | None = Field(
         default=None,
-        description="Location filter. null keeps the user's filter, [] removes it.",
+        description="Location filter. null keeps attempt 1's filter, [] removes it.",
     )
     seniority_levels: list[SeniorityLevel] | None = Field(
         default=None,
-        description="Seniority filter. null keeps the user's filter, [] removes it.",
+        description="Seniority filter. null keeps attempt 1's filter, [] removes it.",
     )
     work_modes: list[WorkMode] | None = Field(
         default=None,
-        description="Work-mode filter. null keeps the user's filter, [] removes it.",
+        description="Work-mode filter. null keeps attempt 1's filter, [] removes it.",
     )
     skills: list[str] | None = Field(
         default=None,
-        description="Skill filter. null keeps the user's filter, [] removes it.",
+        description="Skill filter. null keeps attempt 1's filter, [] removes it.",
+    )
+    remove_salary_filter: bool = Field(
+        default=False,
+        description=(
+            "true removes the user's salary requirement (amount, currency and "
+            "period), so postings that state no salary come back."
+        ),
     )
 
 

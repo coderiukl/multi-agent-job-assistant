@@ -228,3 +228,115 @@ async def test_budget_of_one_skips_the_llm():
 
     assert llm.calls == []
     assert outcome.trace.selected_attempt == 1
+
+
+async def test_salary_filter_is_shown_and_can_be_removed():
+    request = JobSearchRequest(
+        query=ORIGINAL_QUERY,
+        filters=JobSearchFilters(
+            locations=["Đà Nẵng"],
+            salary_min=5000,
+            salary_currency="USD",
+            salary_period="monthly",
+        ),
+    )
+    found = [make_job(20, title="Embedded Software Intern")]
+    agent, llm, service = build(
+        [
+            ai_tool_calls(search("Embedded intern", remove_salary_filter=True)),
+            ai_tool_calls(finish(2, "Đã bỏ yêu cầu lương.")),
+        ],
+        {ORIGINAL_QUERY: [], "Embedded intern": found},
+    )
+
+    outcome = await agent.run(request)
+
+    # The LLM sees the salary requirement it may have to relax.
+    task = llm.calls[0][1].content
+    assert '"salary_min": 5000.0' in task
+    assert '"salary_currency": "USD"' in task
+    refined = service.requests[1].filters
+    assert refined.salary_min is None
+    assert refined.salary_currency is None
+    assert refined.salary_period is None
+    # Other filters stay as the user gave them.
+    assert refined.locations == ["Đà Nẵng"]
+    assert outcome.trace.selected_attempt == 2
+
+
+async def test_salary_filter_is_kept_unless_removed():
+    request = JobSearchRequest(
+        query=ORIGINAL_QUERY,
+        filters=JobSearchFilters(
+            salary_min=5000, salary_currency="USD", salary_period="monthly"
+        ),
+    )
+    agent, _, service = build(
+        [
+            ai_tool_calls(search("Embedded intern", locations=[])),
+            ai_tool_calls(finish(1)),
+        ],
+        {ORIGINAL_QUERY: [], "Embedded intern": []},
+    )
+
+    await agent.run(request)
+
+    assert service.requests[1].filters.salary_min == 5000
+    assert service.requests[1].filters.salary_currency == "USD"
+
+
+class InferringSearchService(QuerySearchService):
+    """Attempt 1 infers a skill filter from the CV, as the query analyzer does
+    when inference is on; agent searches (infer_filters=False) infer nothing."""
+
+    async def search(
+        self, request: JobSearchRequest, *, context: Any = None
+    ) -> JobSearchResult:
+        result = await super().search(request, context=context)
+        applied = request.filters
+        if request.infer_filters:
+            applied = applied.model_copy(update={"skills": ["Kubeflow"]})
+        return result.model_copy(update={"applied_filters": applied})
+
+
+async def test_agent_sees_inferred_filters_and_its_removal_sticks():
+    found = [make_job(30, title="MLOps Engineer")]
+    llm = ScriptedToolLLM(
+        [
+            ai_tool_calls(search("MLOps engineer", skills=[])),
+            ai_tool_calls(finish(2, "Đã bỏ yêu cầu Kubeflow.")),
+        ]
+    )
+    service = InferringSearchService({ORIGINAL_QUERY: [], "MLOps engineer": found})
+    agent = JobSearchAgent(llm=llm, search_service=service)  # type: ignore[arg-type]
+
+    outcome = await agent.run(make_request())
+
+    # The inferred filter is visible to the LLM, so it can relax it.
+    assert '"skills": ["Kubeflow"]' in llm.calls[0][1].content
+    assert outcome.trace.attempts[0].filters.skills == ["Kubeflow"]
+    refined = service.requests[1]
+    assert refined.infer_filters is False
+    assert refined.filters.skills == []
+    # Applied filters the agent left alone carry over from attempt 1.
+    assert refined.filters.locations == ["Đà Nẵng"]
+    assert refined.filters.seniority_levels == [SeniorityLevel.INTERN]
+    assert outcome.trace.attempts[1].filters.skills == []
+    assert outcome.trace.selected_attempt == 2
+
+
+async def test_inferred_filter_is_kept_when_the_agent_relaxes_another():
+    llm = ScriptedToolLLM(
+        [
+            ai_tool_calls(search("MLOps engineer", locations=[])),
+            ai_tool_calls(finish(1)),
+        ]
+    )
+    service = InferringSearchService({ORIGINAL_QUERY: [], "MLOps engineer": []})
+    agent = JobSearchAgent(llm=llm, search_service=service)  # type: ignore[arg-type]
+
+    await agent.run(make_request())
+
+    refined = service.requests[1]
+    assert refined.filters.skills == ["Kubeflow"]
+    assert refined.filters.locations == []

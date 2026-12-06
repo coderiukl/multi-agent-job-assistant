@@ -109,6 +109,11 @@ class JobSearchRequest(JobSchema):
     sort: JobSearchSort = JobSearchSort.RELEVANCE
     page: int = Field(default=1, ge=1)
     page_size: int = Field(default=10, ge=1, le=50)
+    # False: search with exactly these filters. The query analyzer still
+    # rewrites the query but adds no filter inferred from it or from the CV.
+    # The search agent sets it when it relaxes a filter, so that a filter it
+    # removed is not inferred back.
+    infer_filters: bool = True
 
     @field_validator("query")
     @classmethod
@@ -206,6 +211,9 @@ class JobSearchResult(JobSchema):
     retrieved_count: int = Field(ge=0)
     has_more: bool = False
     items: list[JobSearchHit] = Field(default_factory=list)
+    # The filters the search applied: the request's own plus any the query
+    # analyzer inferred from the query or the CV. None when not reported.
+    applied_filters: JobSearchFilters | None = None
 
 
 class JobSearchPage(JobSchema):
