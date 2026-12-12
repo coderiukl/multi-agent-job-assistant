@@ -60,23 +60,46 @@ flowchart TB
     end
 
     subgraph GRAPH["LangGraph Conversation Workflow"]
-        PREP["Context Resolution & Checkpoint Restore"]
-        INTENT["Intent Analysis"]
-        ROUTER{"Clarification / Routing"}
-        PLAN["Workflow Planner"]
-        AGENTS["CV Analysis / Job Search / Job Matching / Career Advice / Cover Letter"]
-        CLARIFY["Clarification / General Response"]
-        PREP --> INTENT --> ROUTER
-        ROUTER -->|Business workflow| PLAN --> AGENTS
-        ROUTER -->|Missing context / Other intent| CLARIFY
+        PREP["Prepare Turn & Resolve Context<br/>(checkpoint restore)"]
+        INTENT["Intent Analysis<br/>(primary + secondary intents)"]
+        GATE{"Primary intent =<br/>clarification?"}
+        PLAN["Workflow Planner<br/>(check required inputs)"]
+        ROUTER{"Missing inputs?<br/>Workflow type"}
+        SINGLE["Single-agent nodes<br/>CV Analysis / Job Matching / Career Advice<br/>General Question / Small Talk / Out of Scope"]
+        MULTI["Multi-step workflow<br/>Job Discovery / Job Recommendation / Full Career"]
+        CLARIFY["Clarification"]
+        HITL{{"Human Review 1<br/>(confirm target job)"}}
+        COVER["Cover Letter Agent"]
+        DRAFT{{"Human Review 2<br/>(approve draft)"}}
+        RESP["Build Response<br/>Record Message & Checkpoint"]
+        PREP --> INTENT --> GATE
+        GATE -->|Yes| CLARIFY
+        GATE -->|No| PLAN --> ROUTER
+        ROUTER -->|Missing CV / job target| CLARIFY
+        ROUTER -->|Single intent| SINGLE
+        ROUTER -->|Composite intents| MULTI
+        SINGLE -->|Cover letter| HITL
+        MULTI -->|Cover letter step| HITL
+        HITL -->|Approved| COVER --> DRAFT
+        HITL -->|Rejected / no target| RESP
+        DRAFT -->|Approved / rejected| RESP
+        SINGLE --> RESP
+        MULTI --> RESP
+        CLARIFY --> RESP
     end
 
     subgraph SEARCH["Hybrid Job Search"]
+        JSAGENT["Job Search Agent (ReAct)<br/>accept / rewrite query / relax filters<br/>max 3 searches, safe fallback"]
+        QA["Job Query Analyzer (LLM)<br/>request → search plan"]
         FILTER["Structured Filters"]
-        VECTOR["Semantic Retrieval"]
+        VECTOR["Semantic Retrieval<br/>dense + sparse (BGE-M3)"]
         RANK["Merge / Ranking / Dedup / Fallback"]
+        JSAGENT --> QA
+        QA --> FILTER
+        QA --> VECTOR
         FILTER --> RANK
         VECTOR --> RANK
+        RANK -->|Observe results| JSAGENT
     end
 
     subgraph INGEST["Airflow Data Engineering"]
@@ -99,8 +122,12 @@ flowchart TB
     API --> FILES
     WORKER --> FILES
     PARSER --> PG
-    AGENTS --> SEARCH
-    AGENTS --> LLM
+    SINGLE --> LLM
+    MULTI --> LLM
+    MULTI --> JSAGENT
+    QA --> LLM
+    JSAGENT --> LLM
+    INTENT --> LLM
     PREP <--> PG
     FILTER --> PG
     VECTOR --> QD
@@ -117,8 +144,9 @@ Chi tiết thiết kế: [Architecture — As Is](docs/architecture-as-is.md).
 1. **Prepare & Resolve Context:** tiếp nhận tin nhắn, `cv_id`, JD và khôi phục trạng thái hội thoại.
 2. **Intent Analysis:** xác định ý định, kiểm tra thông tin cần thiết và yêu cầu bổ sung nếu thiếu.
 3. **Workflow Planning & Routing:** lựa chọn một agent hoặc chuỗi agent tương ứng với yêu cầu.
-4. **Agent Execution:** thực thi tác vụ, sử dụng dữ liệu CV, JD và job search phù hợp.
-5. **Response & Checkpoint:** trả kết quả và lưu trạng thái cho các lượt tiếp theo.
+4. **Agent Execution:** thực thi tác vụ, sử dụng dữ liệu CV, JD và job search phù hợp. Với Job Search, agent kiểu ReAct xem kết quả và có thể tìm lại (viết lại truy vấn hoặc nới lỏng bộ lọc) tối đa 3 lần.
+5. **Human Review (Cover Letter):** người dùng xác nhận job mục tiêu trước khi viết và duyệt bản nháp sau khi viết.
+6. **Response & Checkpoint:** trả kết quả và lưu trạng thái cho các lượt tiếp theo.
 
 Các agent chính sử dụng input/output có cấu trúc qua **Pydantic**:
 
@@ -387,16 +415,7 @@ Frontend mặc định: `http://127.0.0.1:5173`.
 > [!IMPORTANT]
 > Với chế độ chạy thủ công, cần bảo đảm PostgreSQL, Qdrant và các cấu hình kết nối được thiết lập đúng trước khi khởi chạy. Mẫu `.env.example` trong repository là điểm tham chiếu cho các biến môi trường thực tế.
 
-## 📍 Trạng thái dự án
-
-| Đã triển khai | Đang tiếp tục hoàn thiện |
-| --- | --- |
-| Multi-Agent workflow; CV parsing/analysis; hybrid search; job matching; career advice; cover letter | LangSmith evaluation và bộ dữ liệu đánh giá có gán nhãn |
-| Conversation checkpoint; authentication và ownership cho CV/hội thoại | Unit / integration / end-to-end test mở rộng |
-| PDF/ảnh CV, OCR worker bất đồng bộ, chỉnh sửa profile | Human-in-the-loop |
-| Airflow crawling; search context; snapshot phân trang; frontend | Health checks, CI và production deployment |
-
-### Giới hạn hiện tại
+## Giới hạn hiện tại
 
 - Giới hạn upload là một PDF hoặc tối đa năm ảnh, chưa hỗ trợ upload trộn.
 - CV được lưu trên filesystem/volume backend; chưa chuyển sang object storage production.
@@ -406,15 +425,6 @@ Frontend mặc định: `http://127.0.0.1:5173`.
 - Kết quả tìm kiếm phụ thuộc chất lượng, metadata và độ mới của job đã thu thập/index.
 - Snapshot cũ không tự cập nhật sau khi thuật toán thay đổi; cần tìm kiếm mới.
 - Chưa có bộ kiểm thử và hệ thống đánh giá LLM tự động đầy đủ.
-
-## 🗺 Lộ trình phát triển
-
-- [ ] Mở rộng unit, integration và end-to-end tests.
-- [ ] Hoàn thiện GitHub Actions CI và health checks.
-- [ ] Xây dựng dataset và LangSmith evaluation cho Intent Analysis, Job Search, Job Matching.
-- [ ] Hiệu chỉnh ranking/matching theo metrics và dữ liệu thực tế.
-- [ ] Hoàn thiện human-in-the-loop.
-- [ ] Củng cố bảo vệ dữ liệu CV và triển khai production.
 
 ---
 
