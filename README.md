@@ -38,7 +38,7 @@ Hệ thống trợ lý hướng nghiệp sử dụng kiến trúc Multi-Agent đ
 | **Conversation Memory** | Lưu hội thoại và trạng thái xử lý bằng LangGraph Checkpoint. |
 
 ## 🏗 Kiến trúc hệ thống
-![Multi-Agent Job Assistant Architecture](images/architecture-v2.png)
+![Multi-Agent Job Assistant Architecture](images/images/Sodokientruc.png)
 
 ```mermaid
    
