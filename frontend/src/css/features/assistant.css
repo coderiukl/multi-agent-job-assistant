@@ -1316,6 +1316,13 @@
   color: var(--color-text-secondary);
 }
 
+.answer-letter-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
 .answer-letter-text {
   max-height: 28rem;
   overflow: auto;

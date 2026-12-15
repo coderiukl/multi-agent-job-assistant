@@ -36,6 +36,16 @@ export async function getAssistantRun(runId) {
   return body?.data ?? null;
 }
 
+/** Records that the user approved the cover letter of one answer. */
+export async function approveCoverLetter(runId) {
+  const body = await requestJson(
+    `${ENDPOINT}/runs/${encodeURIComponent(runId)}/cover-letter/approve`,
+    { method: "POST" },
+    "Không thể duyệt thư ứng tuyển.",
+  );
+  return body?.data ?? null;
+}
+
 export async function listAssistantThreads(limit = 30) {
   const body = await requestJson(
     `${ENDPOINT}/threads?limit=${encodeURIComponent(limit)}`,

@@ -29,12 +29,13 @@ Giao diện là một khung chat bình thường, **không có nút chọn chứ
 | "CV của mình có hợp JD này không?" + JD dán vào | Phân tích JD, so khớp với CV, chỉ ra kỹ năng còn thiếu |
 | "Lộ trình để trở thành Data Engineer" | Hỏi Job Search số tin tuyển dụng theo từng kỹ năng, xếp ưu tiên kỹ năng theo nhu cầu thị trường |
 | "Nếu theo ngành này thì 5 năm nữa sẽ thế nào?" | Career Advisor dùng tool thị trường: xu hướng tỷ lệ tin theo tháng, phân bổ cấp bậc, lương. Trả lời bằng số liệu kèm giới hạn dữ liệu; phần về nhiều năm tới ghi rõ là nhận định |
-| "Viết thư ứng tuyển cho việc thứ hai" | Lấy công việc J2 từ câu trả lời trước, viết thư, nhờ CV Agent kiểm chứng mọi chi tiết trong thư |
+| "Viết thư ứng tuyển cho việc thứ hai" | Lấy công việc J2 từ câu trả lời trước, viết thư, nhờ CV Agent kiểm chứng mọi chi tiết trong thư. Người dùng đọc, sao chép và bấm **Duyệt** để chốt bản thư |
+| "Viết thư cho việc J2" (khi thư cho J2 đã được duyệt) | Orchestrator giữ nguyên bản đã duyệt và hỏi lại; chỉ viết bản mới khi người dùng nói rõ ("viết lại thư…") |
 | "Tôi có làm Kubernetes mà, sao J1 chỉ 60 điểm?" | **Phản biện**: Matching nhờ CV Agent tìm bằng chứng; có thì chấm lại và đồng ý, không có thì giải thích vì sao chưa đồng ý |
 | "Tôi chỉ muốn việc remote, mấy việc này không hợp" | **Phản biện**: Job Search tìm lại theo ý người dùng, bỏ các việc vừa bị phản đối |
 | "Bạn làm được gì?" | Trả lời trực tiếp, không gọi agent nào |
 
-Nếu yêu cầu thiếu đầu vào (muốn viết thư nhưng chưa có CV, muốn so khớp nhưng chưa có JD), hệ thống hỏi lại thay vì chạy agent vô ích. Một cuộc trò chuyện có nhiều lượt; lượt sau thừa hưởng CV, lịch sử, danh sách công việc và câu trả lời của lượt trước (để người dùng có thể phản biện).
+Nếu yêu cầu thiếu đầu vào (muốn viết thư nhưng chưa có CV, muốn so khớp nhưng chưa có JD), hệ thống hỏi lại thay vì chạy agent vô ích. Nếu kết quả còn yếu mà các agent không tự cải thiện được nữa (việc phù hợp nhất dưới 50 điểm, không đủ tin tuyển dụng dùng được, CV thiếu một phần), hoặc lượt chạy dừng vì chạm giới hạn số bước, câu trả lời vẫn hiện kết quả hiện có, nói rõ giới hạn và kết thúc bằng **một câu hỏi** để người dùng định hướng lượt sau (mở rộng địa điểm, đổi vị trí, bổ sung CV…). Một cuộc trò chuyện có nhiều lượt; lượt sau thừa hưởng CV, lịch sử, danh sách công việc, câu trả lời của lượt trước (để người dùng có thể phản biện) và các thư ứng tuyển đã được duyệt.
 
 Phía sau chatbot là một **pipeline dữ liệu tuyển dụng** (Airflow + dbt) thu thập việc làm từ 6 nguồn mỗi ngày, chuẩn hóa, loại trùng và đánh chỉ mục vector vào Qdrant để Job Search Agent truy vấn.
 
@@ -75,6 +76,7 @@ flowchart TB
             WK -.->|"QUERY / ANSWER"| WK
             ORC --> REV
             REV -. FEEDBACK .-> WK
+            REV -.->|"QUERY / ANSWER"| WK
             REV --> ORC
         end
         SVC --> G
@@ -116,7 +118,7 @@ flowchart TB
 
 Hệ thống chia làm sáu khối:
 
-1. **Frontend** ([frontend/src/features/assistant/](frontend/src/features/assistant/)): khung chat, tải CV, hiển thị tiến trình từng agent, các cuộc trao đổi giữa agent (ai hỏi ai, trả lời gì), phản hồi của agent với ý kiến phản biện, và kết quả dạng thẻ (việc làm, nhận xét CV, lộ trình kèm nhu cầu thị trường, thư ứng tuyển). Phần "Cách hệ thống xử lý" dưới mỗi câu trả lời cho xem toàn bộ nhật ký tin nhắn giữa các agent.
+1. **Frontend** ([frontend/src/features/assistant/](frontend/src/features/assistant/)): khung chat, tải CV, hiển thị tiến trình từng agent, các cuộc trao đổi giữa agent (ai hỏi ai, trả lời gì), phản hồi của agent với ý kiến phản biện, và kết quả dạng thẻ (việc làm, nhận xét CV, lộ trình kèm nhu cầu thị trường, thư ứng tuyển kèm nút **Sao chép** và **Duyệt**). Phần "Cách hệ thống xử lý" dưới mỗi câu trả lời cho xem toàn bộ nhật ký tin nhắn giữa các agent.
 2. **Backend API** ([backend/app/api/v1/](backend/app/api/v1/)): FastAPI, xác thực JWT, kiểm tra quyền sở hữu CV và cuộc trò chuyện.
 3. **Xử lý CV bất đồng bộ**: CV được đọc ngay khi người dùng đính kèm, bởi container `cv-worker` (trích text gốc của PDF, OCR khi cần, rồi LLM chuyển thành CV profile có cấu trúc). Frontend chờ xong mới cho gửi tin nhắn, nên workflow chỉ cần nạp profile đã lưu.
 4. **Multi-agent LangGraph** ([backend/app/graphs/recommendation/](backend/app/graphs/recommendation/), [backend/app/agents/](backend/app/agents/)): trái tim của hệ thống, mô tả chi tiết ở [mục 3](#3-hệ-multi-agent-trên-langgraph).
@@ -158,21 +160,21 @@ sequenceDiagram
 
 ### 3.1 Thế nào mới được gọi là agent
 
-Một thành phần chỉ gọi LLM một lần (trích CV, chấm điểm một cặp CV–JD, viết nháp thư) **chưa được coi là agent**. Trong hệ thống, những thành phần đó là *tool* ([backend/app/tools/](backend/app/tools/)) và agent gọi chúng. Một thành phần chỉ được gọi là agent khi đạt đủ bốn tiêu chí dưới đây. Tiêu chí 2–4 được cài đặt chung trong vòng lặp `run_tool_loop` ([base.py](backend/app/agents/base.py)) và kiểm tra bằng test.
+Một thành phần chỉ gọi LLM một lần (trích CV, chấm điểm một cặp CV–JD, viết nháp thư) **chưa được coi là agent**. Trong hệ thống, những thành phần đó là *tool* ([backend/app/tools/](backend/app/tools/)) và agent gọi chúng. Một thành phần chỉ được gọi là agent khi đạt đủ bốn tiêu chí dưới đây. Tiêu chí 2–4 được cài đặt chung trong vòng lặp `run_tool_loop` ([base.py](backend/app/agents/base.py)) và kiểm tra bằng test. Riêng Job Search có vòng lặp riêng theo cùng nguyên tắc ([job_search_agent.py](backend/app/agents/job_search_agent.py)): lần tìm đầu chạy đúng theo yêu cầu, sau đó LLM chọn `SearchJobs` (tìm lại với truy vấn hoặc bộ lọc khác) hay `FinishSearch` (chọn lần tìm sẽ dùng), tối đa `job_search_agent_max_searches` lần; LLM lỗi thì dùng kết quả lần tìm đầu.
 
 | # | Tiêu chí | Cài đặt | Test |
 | --- | --- | --- | --- |
 | 1 | **Mục tiêu**: sở hữu một mục tiêu và tự đánh giá đã đạt hay chưa | Mỗi agent báo RESULT với trạng thái `OK`, `LOW_QUALITY`, `NO_RESULTS`, `NEEDS_INPUT` hoặc `FAILED` | `rw_01`, `agent_01` |
 | 2 | **Quyết định**: LLM chọn hành động tiếp theo bằng tool call mỗi khi có từ hai lựa chọn trở lên | `run_tool_loop` gắn (`bind_tools`) các hành động *đang hợp lệ* cho LLM. Chỉ còn một lựa chọn thì luật quyết định, không tốn lời gọi LLM | `loop_01`–`loop_03`, `orch_03` |
-| 3 | **Hành động**: hành động là tool hoặc tin nhắn tới agent khác | `ToolSpec`: hành động có hàm `run` được thực hiện rồi trả về observation; hành động không có `run` kết thúc lượt. `AskCVAgent`, `RequestNewSearch`, `CheckMarketDemand` là tin nhắn tới agent khác; `SearchCV`, `CheckDemandTrend`, `CheckRoleLadder`, `CheckSalary` là tool | `agent_01`–`agent_05`, `test_market_insights` |
-| 4 | **Vòng lặp**: quan sát kết quả của từng hành động rồi quyết định lại, trong giới hạn số bước | Observation quay về LLM dưới dạng `ToolMessage`. Ở bước cuối chỉ còn hành động kết thúc lượt, nên vòng lặp luôn dừng | `loop_01`, `loop_06` |
+| 3 | **Hành động**: hành động là tool hoặc tin nhắn tới agent khác | `ToolSpec`: hành động có hàm `run` được thực hiện rồi trả về observation; hành động không có `run` kết thúc lượt. `AskCVAgent` (của Matching, Cover Letter Writer và Reviewer), `RequestNewSearch`, `CheckMarketDemand`, `RequestRevision`, `AskUserToClarify` là tin nhắn tới agent khác hoặc tới người dùng; `SearchCV`, `CheckDemandTrend`, `CheckRoleLadder`, `CheckSalary`, `InspectMatch`, `InspectJob` là tool | `agent_01`–`agent_09`, `test_market_insights` |
+| 4 | **Vòng lặp**: quan sát kết quả của từng hành động rồi quyết định lại, trong giới hạn số bước | Observation quay về LLM dưới dạng `ToolMessage`. Ở bước cuối chỉ còn hành động kết thúc lượt, nên vòng lặp luôn dừng | `loop_01`, `loop_06`–`loop_08` |
 
-Khi không có LLM, hoặc LLM lỗi, trả lời không có tool call hợp lệ, hay chọn hành động không nằm trong danh sách, thì luật của agent (`policy`) quyết định từ đó trở đi. Một hành động đúng cú pháp nhưng không thực hiện được (mã việc không tồn tại, hết lượt hỏi) bị từ chối bằng `ActionRejected`, và lời từ chối trở thành observation để LLM chọn lại (`loop_05`, `agent_02`). Mỗi bước ghi **nguồn quyết định** vào nhật ký: `llm` (LLM chọn), `policy` (chỉ một lựa chọn hoặc không cấu hình LLM) hay `fallback` (LLM hỏng, luật thay thế). Nhờ vậy có thể kiểm chứng LLM thực sự đã quyết định ở bước nào.
+Khi không có LLM, hoặc LLM lỗi, trả lời không có tool call hợp lệ, hay chọn hành động không nằm trong danh sách, thì luật của agent (`policy`) quyết định từ đó trở đi (`loop_04`). Một hành động đúng cú pháp nhưng không thực hiện được (mã việc không tồn tại, hết lượt hỏi) bị từ chối bằng `ActionRejected`, và lời từ chối trở thành observation để LLM chọn lại (`loop_05`, `agent_02`). Hành động kết thúc lượt cũng có thể được kiểm tra trước khi chấp nhận (`ToolSpec.check`), ví dụ Reviewer chọn gửi lại một agent không còn lượt sửa: LLM thấy lý do bị từ chối và chọn lại; nếu đã ở bước cuối thì luật kết thúc lượt (`loop_07`, `loop_08`, `agent_07`). Mỗi bước ghi **nguồn quyết định** vào nhật ký: `llm` (LLM chọn), `policy` (chỉ một lựa chọn hoặc không cấu hình LLM) hay `fallback` (LLM hỏng, luật thay thế). Nhờ vậy có thể kiểm chứng LLM thực sự đã quyết định ở bước nào.
 
 | Thành phần | Loại | Vì sao |
 | --- | --- | --- |
 | Orchestrator, CV Agent, Job Search, Matching, Career Advisor, Cover Letter Writer, Reviewer | **Agent** | Đạt đủ 4 tiêu chí |
-| CV Extractor, Candidate Profiler, CV Quality Assessor, CV Search, JD Parser, Match Scorer, Career Plan Writer, Cover Letter Drafter, Answer Composer | **Tool** | Làm một việc (một lời gọi LLM hoặc theo luật), không tự quyết định bước tiếp theo |
+| CV Extractor, Candidate Profiler, CV Quality Assessor, CV Search, JD Parser, Match Scorer, Career Plan Writer, Cover Letter Drafter, Market Insights, Answer Composer | **Tool** | Làm một việc (một lời gọi LLM hoặc theo luật), không tự quyết định bước tiếp theo |
 
 ### 3.2 Bảy agent
 
@@ -184,7 +186,7 @@ Khi không có LLM, hoặc LLM lỗi, trả lời không có tool call hợp l�
 | **Matching** ([matching_agent.py](backend/app/agents/matching_agent.py)) | Điểm phù hợp đáng tin: điểm thấp không phải do bỏ sót bằng chứng hay do tìm sai việc | `AskCVAgent(job, requirement)` / `RequestNewSearch(query)` / `FinishMatching` | Match Scorer, JD Parser |
 | **Career Advisor** ([career_advisor_agent.py](backend/app/agents/career_advisor_agent.py)) | Lộ trình kỹ năng và triển vọng nghề nghiệp dựa trên CV và số liệu thị trường | `CheckMarketDemand(skills)` (hỏi Job Search) / `CheckDemandTrend(role)` / `CheckRoleLadder(role)` / `CheckSalary(role)` / `WritePlan(priority_skills)`, tối đa 2 vai trò mỗi lượt | Market Insights, Career Plan Writer |
 | **Cover Letter Writer** ([cover_letter_writer_agent.py](backend/app/agents/cover_letter_writer_agent.py)) | Thư ứng tuyển chỉ nêu những gì CV chứng minh được | `AskCVAgent(claim, terms)` / `ReviseLetter(instructions)` / `FinishLetter` | Cover Letter Drafter |
-| **Reviewer** ([reviewer_agent.py](backend/app/agents/reviewer_agent.py)) | Không kết quả nào đến người dùng khi còn lỗi sửa được | `ApproveRecommendation` / `RequestRevision(target, …)` | 7 kiểm tra tự động ([mục 3.9](#39-reviewer-và-vòng-phản-hồi)) |
+| **Reviewer** ([reviewer_agent.py](backend/app/agents/reviewer_agent.py)) | Không kết quả nào đến người dùng khi còn lỗi sửa được, và không kết quả yếu nào đến người dùng mà không kèm cách cải thiện | Xem trước khi quyết: `InspectMatch(job)` / `InspectJob(job)` / `CheckRequestFit` / `InspectCoverLetter` / `AskCVAgent(question, terms)`. Kết thúc lượt: `RequestRevision(target, …)` / `AskUserToClarify(question)` / `ApproveRecommendation`, tối đa 4 bước | 7 kiểm tra tự động ([mục 3.9](#39-reviewer-và-vòng-phản-hồi)) |
 
 LLM của CV Agent chỉ thấy *dàn ý* CV (danh sách kỹ năng, chức danh, tên dự án), nên muốn trả lời câu hỏi nó phải gọi `SearchCV`, và câu trả lời chỉ được trích những đoạn mà lần tìm thực sự trả về (`agent_03`). Kỹ năng tìm thấy trong nội dung CV nhưng thiếu trong danh sách kỹ năng được bổ sung vào hồ sơ (`uc1c`).
 
@@ -214,7 +216,7 @@ graph TD
 
 Hai hàm routing ([routing.py](backend/app/graphs/recommendation/routing.py)) không tự suy luận; chúng chỉ ánh xạ `next_agent` (do Orchestrator hoặc Reviewer quyết định) sang tên node. Mọi quyết định nằm trong các agent.
 
-Có hai kiểu trao đổi trực tiếp giữa agent **không đi qua cạnh của graph**. Câu hỏi (QUERY) như Matching hỏi CV Agent, Cover Letter Writer hỏi CV Agent, Career Advisor hỏi Job Search được trả lời ngay bên trong node của agent hỏi, vì agent hỏi cần câu trả lời để quyết định bước tiếp. Đề nghị làm lại (FEEDBACK) giữa hai agent, như Matching đề nghị Job Search tìm lại, thì được ghi vào nhật ký và chờ Orchestrator quyết định chuyển hay không. Cả hai kiểu đều được ghi vào nhật ký tin nhắn và hiển thị trên giao diện.
+Có hai kiểu trao đổi trực tiếp giữa agent **không đi qua cạnh của graph**. Câu hỏi (QUERY) như Matching hỏi CV Agent, Cover Letter Writer hỏi CV Agent, Reviewer hỏi CV Agent, Career Advisor hỏi Job Search được trả lời ngay bên trong node của agent hỏi, vì agent hỏi cần câu trả lời để quyết định bước tiếp. Đề nghị làm lại (FEEDBACK) giữa hai agent, như Matching đề nghị Job Search tìm lại, thì được ghi vào nhật ký và chờ Orchestrator quyết định chuyển hay không. Cả hai kiểu đều được ghi vào nhật ký tin nhắn và hiển thị trên giao diện.
 
 ### 3.4 State dùng chung
 
@@ -222,9 +224,9 @@ Có hai kiểu trao đổi trực tiếp giữa agent **không đi qua cạnh c�
 
 | Nhóm | Trường | Ai ghi |
 | --- | --- | --- |
-| Đầu vào | `request`, `cv_id`, `history` (4 lượt gần nhất), `previous_jobs` (J1..Jn lượt trước), `previous_result` (câu trả lời trước) | RunService |
-| Kế hoạch | `analysis` (mục tiêu, truy vấn, job được nhắc tới, phần bị phản biện, kỹ năng người dùng khẳng định, phần thiếu), `plan`, `target_jobs` | Orchestrator |
-| Điều phối | `messages` (nhật ký), `next_agent`, `completed_steps`, `steps_taken`, `revision_counts`, `handled_requests`, `request_counts`, `retry_counts`, `finish_reason` | Orchestrator, Reviewer, mọi agent |
+| Đầu vào | `run_id`, `request`, `cv_id`, `history` (4 lượt gần nhất), `previous_jobs` (J1..Jn lượt trước), `previous_result` (câu trả lời trước), `approved_letters` (thư người dùng đã duyệt) | RunService |
+| Kế hoạch | `analysis` (mục tiêu, truy vấn, job được nhắc tới, phần bị phản biện, kỹ năng người dùng khẳng định, có yêu cầu viết lại thư đã duyệt không, phần thiếu), `plan`, `target_jobs` | Orchestrator |
+| Điều phối | `messages` (nhật ký), `next_agent`, `completed_steps`, `steps_taken`, `revision_counts`, `handled_requests`, `request_counts`, `retry_counts`, `finish_reason`, `stop_reason` (`completed` / `early` / `step_budget`) | Orchestrator, Reviewer, mọi agent |
 | Kết quả agent | `cv_profile`, `cv_completeness`, `candidate_profile`, `cv_review` · `search_rounds`, `found_jobs`, `parsed_jobs` · `match_outcomes` · `career_plan`, `market_demand`, `market_outlook` · `cover_letter`, `cover_letter_job` · `agent_errors` | agent tương ứng |
 | Phản biện | `critique_responses` (phán quyết của agent với ý kiến người dùng) | agent bị phản biện |
 | Kiểm duyệt | `reviews` | Reviewer |
@@ -245,7 +247,7 @@ LLM của Orchestrator trả về 1–3 mục tiêu kèm truy vấn, địa đi�
 | `critique` | câu trả lời trước | agent đã tạo ra kết quả bị phản biện ([mục 3.8](#38-phản-biện-từ-người-dùng)) | |
 | `general` | | không có, trả lời trực tiếp | |
 
-Mục tiêu thiếu đầu vào bị bỏ khỏi kế hoạch và phần thiếu được ghi vào `missing_inputs`. Không có CV thì CV Agent và Matching bị bỏ. Với nhiều mục tiêu, kế hoạch là **hợp các tập agent**, sắp theo thứ tự CV Agent → Job Search → Matching → Career Advisor → Cover Letter Writer, và luôn kết thúc bằng Reviewer. Ví dụ "nhận xét CV và viết thư cho J2" cho kế hoạch:
+Mục tiêu thiếu đầu vào bị bỏ khỏi kế hoạch và phần thiếu được ghi vào `missing_inputs`. `cover_letter` cho một việc mà người dùng đã duyệt thư cũng bị bỏ, với `missing_inputs = [letter_rewrite]`, trừ khi tin nhắn nói rõ muốn bản mới ([mục 3.11.1](#3111-duyệt-thư-ứng-tuyển)). Không có CV thì CV Agent và Matching bị bỏ. Với nhiều mục tiêu, kế hoạch là **hợp các tập agent**, sắp theo thứ tự CV Agent → Job Search → Matching → Career Advisor → Cover Letter Writer, và luôn kết thúc bằng Reviewer. Ví dụ "nhận xét CV và viết thư cho J2" cho kế hoạch:
 
 ```text
 CV Agent → Cover Letter Writer → Reviewer → (Orchestrator tổng hợp câu trả lời)
@@ -260,7 +262,7 @@ Sau mỗi báo cáo, Orchestrator lập danh sách **lựa chọn hợp lệ** (
 | `request` | Một agent vừa đề nghị agent khác làm lại (FEEDBACK giữa hai agent), agent nhận nằm trong kế hoạch và cặp agent này chưa dùng hết `agent_max_peer_requests` |
 | `step` | Còn bước trong kế hoạch có đủ dữ liệu đầu vào (bảng phụ thuộc bên dưới) |
 | `retry` | Agent vừa báo `FAILED` và còn lượt thử lại (`agent_max_retries`) |
-| `finish` | Hết kế hoạch, hoặc kết quả vừa báo `NO_RESULTS` / `FAILED` |
+| `finish` | Hết kế hoạch, hoặc kết quả vừa báo `NO_RESULTS` / `FAILED`. Khi đã dùng hết `orchestrator_max_steps`, đây là lựa chọn duy nhất |
 
 Chỉ khi có **từ hai lựa chọn trở lên**, LLM của Orchestrator mới được hỏi, bằng tool `HandoffToAgent(agent)` hoặc `FinishWorkflow`, kèm lý do của từng lựa chọn. Khi chỉ có một lựa chọn (đi tiếp theo kế hoạch), luật quyết định và không tốn lời gọi LLM. Lựa chọn nằm ngoài danh sách bị bỏ và luật quyết định thay (`uc7c`). Khi từ chối một đề nghị, Orchestrator gửi INFORM cho agent đề nghị kèm lý do. Đặt `orchestrator_mode = "rules"` để tắt LLM ở bước này (`uc7d`).
 
@@ -289,7 +291,9 @@ Các use case dưới đây đều chạy trên graph thật với LLM giả l�
 | **UC3b** | Career Advisor dùng tool thị trường | Người dùng hỏi triển vọng ("5 năm nữa thế nào", "có nên theo", lương, thăng tiến) | LLM của Career Advisor chọn tool cần thiết: xu hướng theo tháng, phân bổ cấp bậc, lương. Lộ trình và câu trả lời chỉ trích số liệu của tool, kèm giới hạn dữ liệu, và ghi rõ phần nói về nhiều năm tới là nhận định ([mục 3.7.1](#371-tool-thị-trường-của-career-advisor)) | `uc3b`, `test_market_insights` |
 | **UC4** | Cover Letter Writer ⇄ CV Agent | Bản nháp có chi tiết không tìm thấy trong CV | Writer hỏi CV Agent về chi tiết đó, rồi viết lại thư: bỏ chi tiết không có bằng chứng, dùng bằng chứng CV Agent xác nhận | `uc4`, `uc4b`, `agent_05` |
 | **UC5** | Người dùng → agent bị phản biện | Người dùng không đồng ý với câu trả lời trước | Agent kiểm chứng và trả lời đồng ý / đồng ý một phần / chưa đồng ý, kèm bằng chứng ([mục 3.8](#38-phản-biện-từ-người-dùng)) | `uc5a`–`uc5h`, `rw_15` |
-| **UC6** | Reviewer → agent | Kết quả chưa đạt một trong 7 kiểm tra | Agent làm lại theo phản hồi, các bước sau chạy lại, Reviewer kiểm tra lần nữa ([mục 3.9](#39-reviewer-và-vòng-phản-hồi)) | `rw_07`–`rw_10` |
+| **UC6** | Reviewer → agent | Kết quả chưa đạt một trong 7 kiểm tra, hoặc LLM của Reviewer xem chi tiết (`InspectMatch`, `CheckRequestFit`…) và thấy cần làm lại | Agent làm lại theo phản hồi, các bước sau chạy lại, Reviewer kiểm tra lần nữa ([mục 3.9](#39-reviewer-và-vòng-phản-hồi)) | `rw_07`–`rw_10`, `agent_06`, `agent_07` |
+| **UC6b** | Reviewer ⇄ CV Agent | Trong lượt kiểm duyệt, LLM của Reviewer nghi một yêu cầu bị chấm thiếu hoặc một chi tiết trong thư, chọn `AskCVAgent` | CV Agent tìm trong CV và trả lời kèm trích dẫn; Reviewer dựa vào đó để duyệt hoặc gửi lại | `uc6b`, `agent_08` |
+| **UC6c** | Reviewer → người dùng | Kết quả còn yếu và không agent nào cải thiện được nữa (hết lượt sửa, hoặc kho việc không có việc hợp hơn) | Reviewer chọn `AskUserToClarify`: kết quả vẫn được hiện, kèm một câu hỏi cho người dùng ([mục 3.9.1](#391-kết-quả-yếu-và-khi-chạm-giới-hạn)) | `rw_10`, `rw_10b`, `agent_09` |
 | **UC7** | Orchestrator ⇄ agent thất bại | Một agent báo `FAILED` | LLM của Orchestrator chọn thử lại, bỏ qua để đi tiếp, hay dừng và trả lời | `uc7`–`uc7d` |
 
 Ví dụ UC1 và UC2 trong cùng một lượt (các con số là giả định):
@@ -382,7 +386,7 @@ sequenceDiagram
 
 Không có LLM thì luật quyết định: câu hỏi có "năm nữa", "tương lai", "triển vọng" chạy tool xu hướng và cấp bậc; có "lương", "thu nhập" chạy tool lương. Vai trò lấy theo tên người dùng nêu, nếu không có thì theo vị trí CV phù hợp nhất. Giao diện hiển thị cột tỷ lệ theo tháng, thanh tỷ lệ theo cấp bậc, bảng lương và các giới hạn ngay trong phần lộ trình.
 
-Mỗi agent chỉ hỏi CV Agent tối đa `agent_max_cv_questions` lần một lượt, và mỗi cặp agent chỉ được Orchestrator chuyển tối đa `agent_max_peer_requests` đề nghị, nên các cuộc trao đổi luôn kết thúc.
+Mỗi agent chỉ hỏi CV Agent tối đa `agent_max_cv_questions` lần một lượt (Reviewer một lần), và mỗi cặp agent chỉ được Orchestrator chuyển tối đa `agent_max_peer_requests` đề nghị, nên các cuộc trao đổi luôn kết thúc.
 
 ### 3.8 Phản biện từ người dùng
 
@@ -438,9 +442,35 @@ Reviewer chỉ kiểm tra kết quả của các agent có trong kế hoạch:
 | `cover_letter_failed` | Không viết được thư (trừ lỗi cố định) | Cover Letter Writer |
 | `cover_letter_ungrounded` | Thư có chi tiết không tìm thấy trong CV | Cover Letter Writer |
 
-Trên nền các kiểm tra này, LLM chọn một trong hai tool `ApproveRecommendation` hoặc `RequestRevision`. Quyết định của LLM chỉ được dùng khi hợp lệ (agent nằm trong kế hoạch, còn lượt sửa, mã J ánh xạ được về job thật); nếu không, Reviewer dùng quyết định theo luật. Agent nhận FEEDBACK dùng nội dung phản hồi để làm khác đi: CV Agent đọc lại tệp với trọng tâm được chỉ ra, Job Search dùng truy vấn gợi ý và chỉ giữ việc mới, Matching chấm lại, Cover Letter Writer viết lại thư.
+Kết quả các kiểm tra chỉ là điểm xuất phát. Reviewer chạy cùng vòng lặp `run_tool_loop` như các agent khác, tối đa `reviewer_max_steps` bước (mặc định 4): LLM xem những gì nó nghi ngờ, quan sát kết quả rồi mới quyết định.
 
-Mỗi agent chỉ bị gửi lại tối đa `recommendation_max_revisions` lần (mặc định 1). Hết lượt sửa, Reviewer chấp nhận kết quả hiện có và ghi các vấn đề còn lại thành lưu ý trong câu trả lời.
+| Tool | Reviewer thấy gì | Dùng khi |
+| --- | --- | --- |
+| `InspectMatch(job)` | Từng yêu cầu của một việc đã chấm: đáp ứng / một phần / thiếu, có bắt buộc không, bằng chứng trong CV, kết quả kiểm tra nhất quán | Điểm có vẻ quá cao hoặc quá thấp so với bằng chứng, hoặc trước khi gửi Matching chấm lại |
+| `InspectJob(job)` | Kỹ năng, các yêu cầu đã tách, vấn đề dữ liệu, đoạn đầu mô tả của một tin | Nghi một việc không hợp yêu cầu |
+| `CheckRequestFit` | Bao nhiêu tin đã tìm có cùng vị trí hoặc ít nhất hai kỹ năng chính của ứng viên | Nghi Job Search tìm lệch yêu cầu |
+| `InspectCoverLetter` | Nội dung thư, bằng chứng CV được trích, các cảnh báo | Có viết thư |
+| `AskCVAgent(question, terms)` | Câu trả lời của CV Agent kèm trích dẫn (một câu hỏi mỗi lượt) | Nghi một yêu cầu bị chấm thiếu hoặc một chi tiết trong thư |
+
+Rồi LLM kết thúc lượt bằng một trong ba tool: `RequestRevision(target, …)` gửi lại một agent, `AskUserToClarify(question)` hỏi người dùng ([mục 3.9.1](#391-kết-quả-yếu-và-khi-chạm-giới-hạn)), hoặc `ApproveRecommendation`. Chỉ những hành động hợp lệ mới được đưa cho LLM: `RequestRevision` chỉ có khi còn agent được gửi lại (agent có trong kế hoạch và còn lượt sửa; Job Search và Matching có thể bị gửi lại dù 7 kiểm tra đều đạt, nếu LLM thấy cần sau khi xem chi tiết, còn CV Agent và Cover Letter Writer chỉ bị gửi lại khi kiểm tra của chúng không đạt), `AskUserToClarify` chỉ có khi kết quả yếu. `RequestRevision` được kiểm tra trước khi chấp nhận (agent nằm trong kế hoạch, còn lượt sửa, mã J ánh xạ được về việc đã chấm); sai thì LLM nhận lý do và chọn lại (`agent_07`). Không có LLM, hoặc LLM lỗi, thì Reviewer dùng quyết định theo luật (ưu tiên lỗi ở phía trước: CV, rồi tìm việc, rồi so khớp, rồi thư). Mỗi bước và những gì Reviewer đã xem được ghi vào RESULT/FEEDBACK của nó (`decisions`, `checks`).
+
+Agent nhận FEEDBACK dùng nội dung phản hồi để làm khác đi: CV Agent đọc lại tệp với trọng tâm được chỉ ra, Job Search dùng truy vấn gợi ý và chỉ giữ việc mới, Matching chấm lại, Cover Letter Writer viết lại thư. Mỗi agent chỉ bị gửi lại tối đa `recommendation_max_revisions` lần (mặc định 1).
+
+#### 3.9.1 Kết quả yếu và khi chạm giới hạn
+
+Hết lượt sửa không có nghĩa là kết quả đã tốt. Reviewer coi kết quả là **yếu** khi còn một lỗi trong 7 kiểm tra, hoặc khi việc phù hợp nhất chỉ đạt dưới 50 điểm (điểm thấp mà khớp với bằng chứng là điểm đúng, nhưng vẫn là kết quả kém với người dùng). Khi đó vòng lặp không quay thêm vòng nữa mà Reviewer hỏi người dùng: LLM viết câu hỏi qua `AskUserToClarify`, hoặc luật viết theo vấn đề quan trọng nhất:
+
+| Vấn đề còn lại | Câu hỏi theo luật (rút gọn) |
+| --- | --- |
+| CV thiếu một phần | Bổ sung phần đó rồi gửi lại CV, hoặc kể ngắn gọn trong tin nhắn |
+| Không có hoặc quá ít tin dùng được | Mở rộng tiêu chí: địa điểm khác, việc remote, vị trí gần hơn |
+| Việc phù hợp nhất dưới 50 điểm | Tìm vị trí sát kinh nghiệm hiện có hơn, hay giữ hướng này và bổ sung kỹ năng còn thiếu |
+| Thư có chi tiết không có trong CV | Xác nhận chi tiết đó đúng, hay bỏ khỏi thư |
+| So khớp lỗi hoặc đáng ngờ | Có muốn chấm lại các việc đó không |
+
+Câu hỏi được ghi thành tin `QUERY` từ Reviewer tới người dùng, RESULT của Reviewer có trạng thái `NEEDS_INPUT`, và câu hỏi được gắn vào cuối câu trả lời dưới dạng chữ thường ("**Để kết quả tốt hơn:** …"), không phải nút bấm. Phần này do code gắn vào sau khi LLM viết câu trả lời, nên không bị LLM bỏ sót. Tin nhắn trả lời của người dùng là một lượt mới, hiểu được nhờ lịch sử hội thoại.
+
+Orchestrator cũng ghi lại vì sao lượt chạy dừng (`stop_reason`): `completed` khi mọi bước trong kế hoạch đã xong, `early` khi dừng sớm vì một bước báo không có kết quả dùng được, `step_budget` khi dùng hết `orchestrator_max_steps`. Với `early` và `step_budget`, câu trả lời có thêm một lưu ý về phần chưa xong (và nếu Reviewer chưa kịp chạy thì nói rõ kết quả chưa được kiểm tra chất lượng lần cuối). Câu hỏi khi đó do chính luật của Reviewer viết dựa trên kết quả hiện có (`rw_10c`). Kết quả là `FinalRecommendation` có thêm hai trường `limitations` và `follow_up_question`.
 
 ### 3.10 Nhật ký tin nhắn giữa các agent
 
@@ -450,7 +480,7 @@ Mỗi tin nhắn trong `messages` gồm số thứ tự, người gửi, ngườ
 | --- | --- | --- |
 | `TASK` | Người dùng → Orchestrator, Orchestrator → agent | Giao việc. Việc chuyển theo đề nghị của agent khác có `feedback_seq` |
 | `RESULT` | Agent → Orchestrator | Báo kết quả, trạng thái `OK`, `LOW_QUALITY`, `NO_RESULTS`, `NEEDS_INPUT` hoặc `FAILED` |
-| `QUERY` | Agent → agent | Hỏi agent khác: Matching và Cover Letter Writer hỏi CV Agent, Career Advisor hỏi Job Search |
+| `QUERY` | Agent → agent, Reviewer → người dùng | Hỏi agent khác: Matching, Cover Letter Writer và Reviewer hỏi CV Agent, Career Advisor hỏi Job Search. Reviewer hỏi người dùng khi kết quả yếu (câu hỏi được gắn vào câu trả lời) |
 | `ANSWER` | Agent → agent, agent → người dùng | Trả lời một QUERY hoặc một CRITIQUE (`reply_to`). Trả lời phản biện có `verdict` |
 | `FEEDBACK` | Reviewer → agent, agent → agent | Yêu cầu làm lại của Reviewer, hoặc đề nghị làm lại giữa hai agent (Matching → Job Search) |
 | `CRITIQUE` | Người dùng → agent | Ý kiến phản biện, gửi tới agent đã tạo ra kết quả bị phản biện |
@@ -465,12 +495,30 @@ Mỗi tin nhắn tạo một **lượt chạy (run)** độc lập của graph; 
 - **Công việc trước đó**: danh sách J1..Jn của câu trả lời gần nhất, để Orchestrator ánh xạ "việc thứ hai" về đúng tin tuyển dụng.
 - **Câu trả lời trước**: điểm từng việc, nhận xét CV, lộ trình, thư ứng tuyển, để Orchestrator biết người dùng đang phản biện phần nào và agent bị phản biện so sánh với kết quả cũ.
 - **CV**: nếu tin nhắn mới không kèm CV, lượt mới dùng CV đã gửi trước đó trong cuộc trò chuyện.
+- **Thư đã duyệt**: các thư ứng tuyển người dùng đã bấm Duyệt trong cuộc trò chuyện (việc nào, tiêu đề thư), để Orchestrator biết bản nào đã được chốt ([mục 3.11.1](#3111-duyệt-thư-ứng-tuyển)).
+
+#### 3.11.1 Duyệt thư ứng tuyển
+
+Thư ứng tuyển là kết quả người dùng sẽ gửi đi bằng tên mình, nên hệ thống để **người dùng duyệt** (human-in-the-loop). Workflow không dừng giữa chừng để chờ; việc duyệt diễn ra sau khi lượt chạy xong:
+
+1. Thẻ thư có nút **Sao chép** và **Duyệt**. Nếu thư còn mục "Cần kiểm tra lại" (chi tiết chưa đối chiếu được với CV), giao diện hỏi xác nhận trước khi duyệt.
+2. `POST /api/v1/assistant/runs/{run_id}/cover-letter/approve` ghi thời điểm duyệt vào trường `cover_letter_approved_at` của lượt chạy và lưu lại ([recommendation.py](backend/app/services/recommendation.py)). Duyệt lần nữa giữ thời điểm đầu tiên. Lượt chưa xong hoặc không có thư trả `409 COVER_LETTER_NOT_AVAILABLE`; lượt của người khác trả `404`.
+3. Nút đổi thành nhãn **Đã duyệt**, giữ nguyên khi tải lại trang hay mở lại cuộc trò chuyện.
+
+Trạng thái duyệt được đưa vào ngữ cảnh của các lượt sau (`approved_letters` trong state, `<APPROVED_LETTERS>` trong prompt của Orchestrator), nên Orchestrator xử lý khác nhau tùy tin nhắn:
+
+| Người dùng nhắn (thư cho J2 đã duyệt) | Orchestrator | Kết quả |
+| --- | --- | --- |
+| "Viết thư ứng tuyển cho việc J2" | `rewrite_approved_letter = false` → bỏ `cover_letter` khỏi kế hoạch, `missing_inputs = [letter_rewrite]` | Không gọi Cover Letter Writer; trả lời rằng thư đã được duyệt và giữ nguyên, muốn bản mới thì nhắn "viết lại thư" kèm điều cần đổi |
+| "Viết lại thư cho J2, nhấn mạnh Python" hoặc phản biện thư | `rewrite_approved_letter = true` (hoặc mục tiêu `critique`) → chạy như bình thường | Thư mới, ở trạng thái chưa duyệt; câu trả lời có **Lưu ý** rằng bản đã duyệt vẫn giữ ở tin nhắn trước |
+
+LLM của Orchestrator quyết định `rewrite_approved_letter`; khi không có LLM thì luật từ khóa ("viết lại", "bản mới", "sửa thư"…) thay thế. Việc so khớp thư đã duyệt với công việc đang được nhắc tới dùng `job_id`. Test: `rw_17`, `rw_18`, `rw_18b`, `api_06`.
 
 ### 3.12 Bảo đảm workflow luôn dừng
 
 | Lớp giới hạn | Giá trị |
 | --- | --- |
-| Số bước trong vòng lặp của mỗi agent | 4 (`agent_max_steps`) |
+| Số bước trong vòng lặp của mỗi agent | 4 (`agent_max_steps`); Reviewer 4 (`reviewer_max_steps`) |
 | Số câu hỏi một agent gửi CV Agent trong một lượt | 2 (`agent_max_cv_questions`) |
 | Số đề nghị Orchestrator chuyển cho mỗi cặp agent | 1 (`agent_max_peer_requests`) |
 | Số lần thử lại một agent thất bại | 1 (`agent_max_retries`) |
@@ -478,8 +526,10 @@ Mỗi tin nhắn tạo một **lượt chạy (run)** độc lập của graph; 
 | Số lần tìm của Job Search | 3 (`job_search_agent_max_searches`) |
 | Số bước điều phối của Orchestrator | 30 (`orchestrator_max_steps`) |
 | `recursion_limit` của LangGraph | 150 |
-| Timeout một lô Matching | 180 giây |
+| Timeout một lô Matching | 180 giây (`job_matching_workflow_timeout_seconds`) |
 | Timeout mỗi lượt chạy | 900 giây (`recommendation_run_timeout_seconds`) |
+
+Chạm giới hạn số bước của Orchestrator hoặc hết lượt sửa không làm lượt chạy thất bại: câu trả lời dùng kết quả đã có, nêu giới hạn đã chạm và hỏi người dùng muốn đi tiếp thế nào ([mục 3.9.1](#391-kết-quả-yếu-và-khi-chạm-giới-hạn)).
 
 ### 3.13 Đọc code ở đâu
 
@@ -493,7 +543,7 @@ backend/app/
 │   ├── matching_agent.py             # chấm điểm, hỏi CV Agent, đề nghị tìm lại
 │   ├── career_advisor_agent.py       # lộ trình theo nhu cầu thị trường, tool thị trường (xu hướng, cấp bậc, lương)
 │   ├── cover_letter_writer_agent.py  # thư ứng tuyển có kiểm chứng
-│   └── reviewer_agent.py             # 7 kiểm tra + LLM duyệt / gửi lại
+│   └── reviewer_agent.py             # 7 kiểm tra, tool xem xét, hỏi CV Agent, duyệt / gửi lại / hỏi người dùng
 ├── tools/            # tool một việc: cv_extractor, cv_search, match_scorer, market_insights, answer_composer…
 ├── graphs/recommendation/
 │   ├── state.py      # RecommendationState
@@ -515,15 +565,18 @@ Tài liệu đầy đủ ở Swagger UI (`/docs`). Các endpoint chính của ch
 | Endpoint | Mô tả |
 | --- | --- |
 | `POST /api/v1/assistant/messages` `{message, cv_id?, thread_id?}` | Tạo lượt chạy, trả **202** ngay. Không có `thread_id` thì mở cuộc trò chuyện mới |
-| `GET /api/v1/assistant/runs/{run_id}` | Trạng thái (`queued` / `running` / `completed` / `failed`), kế hoạch, tiến trình từng agent, nhật ký tin nhắn, câu trả lời |
+| `GET /api/v1/assistant/runs/{run_id}` | Trạng thái (`queued` / `running` / `completed` / `failed`), kế hoạch, tiến trình từng agent, nhật ký tin nhắn, câu trả lời, thời điểm duyệt thư (`cover_letter_approved_at`) |
+| `POST /api/v1/assistant/runs/{run_id}/cover-letter/approve` | Người dùng duyệt thư ứng tuyển của một câu trả lời ([mục 3.11.1](#3111-duyệt-thư-ứng-tuyển)) |
 | `GET /api/v1/assistant/threads` | Danh sách cuộc trò chuyện gần nhất |
 | `GET /api/v1/assistant/threads/{thread_id}` | Toàn bộ các lượt của một cuộc trò chuyện |
 | `DELETE /api/v1/assistant/threads/{thread_id}` | Xóa cuộc trò chuyện |
-| `POST /api/v1/cvs` · `GET /api/v1/cvs/processing-tasks/{task_id}` | Tải CV và theo dõi tác vụ đọc CV |
-| `/api/v1/jobs` | Tìm việc trực tiếp |
-| `/api/v1/auth` | Đăng ký, đăng nhập (JWT) |
+| `POST /api/v1/cvs` · `GET /api/v1/cvs/processing-tasks/{task_id}` | Tải CV (trả **202** + `task_id`) và theo dõi tác vụ đọc CV |
+| `GET` · `PATCH` · `DELETE /api/v1/cvs/{cv_id}` | Xem, sửa CV profile đã trích; xóa CV (kèm các cuộc trò chuyện đã dùng CV đó) |
+| `POST /api/v1/jobs/search` | Tìm việc trực tiếp bằng hybrid search, có giới hạn tần suất (`429`) |
+| `POST /api/v1/auth/register` · `POST /api/v1/auth/login` · `GET /api/v1/auth/me` | Đăng ký, đăng nhập (JWT), thông tin tài khoản |
+| `GET /health` | Kiểm tra dịch vụ |
 
-Lỗi đáng chú ý: `422 EMPTY_MESSAGE` (không có tin nhắn lẫn CV), `409 CV_NOT_READY` (CV đang xử lý), `409 ASSISTANT_BUSY` (mỗi người dùng chỉ có một lượt chạy cùng lúc). Lượt thất bại có mã `RUN_TIMEOUT`, `RUN_FAILED`, `RUN_CANCELLED` hoặc `RUN_INTERRUPTED`. Người dùng khác truy cập lượt chạy, cuộc trò chuyện hay CV không phải của mình nhận `404`.
+Lỗi đáng chú ý: `422 EMPTY_MESSAGE` (không có tin nhắn lẫn CV), `409 CV_NOT_READY` (CV đang xử lý), `409 ASSISTANT_BUSY` (mỗi người dùng chỉ có một lượt chạy cùng lúc), `409 COVER_LETTER_NOT_AVAILABLE` (duyệt thư ở câu trả lời không có thư hoặc chưa xong). Lượt thất bại có mã `RUN_TIMEOUT`, `RUN_FAILED`, `RUN_CANCELLED` hoặc `RUN_INTERRUPTED`. Người dùng khác truy cập lượt chạy, cuộc trò chuyện hay CV không phải của mình nhận `404`.
 
 ---
 
@@ -633,7 +686,7 @@ python -m app.cli reprocess-raw-jobs              # xử lý lại raw → jobs 
 multi-agent-job-assistant/
 ├── backend/
 │   ├── alembic/              # migration
-│   ├── tests/                # unit, api, graph, integration
+│   ├── tests/                # unit, api, graph, integration, live
 │   └── app/
 │       ├── agents/           # 7 agent + vòng lặp chung (base.py)
 │       ├── tools/            # tool một việc mà agent gọi
@@ -642,12 +695,15 @@ multi-agent-job-assistant/
 │       ├── prompts/          # prompt của agent và tool
 │       ├── schemas/          # Pydantic schemas
 │       ├── services/         # nghiệp vụ: run service, job search, matching, CV…
+│       ├── cli/              # lệnh vận hành: cv-worker, index-jobs, purge-expired-cvs…
 │       ├── crawlers/ normalizers/ embeddings/ vectorstores/  # dữ liệu việc làm
-│       └── core/ database/ repositories/ llm/
+│       ├── data/             # skill_taxonomy.json
+│       └── core/ database/ repositories/ llm/ middleware/ utils/
 ├── airflow/                  # DAG + compose cho Postgres, Qdrant, Airflow
 ├── dbt/job_analytics/        # tầng phân tích
 ├── frontend/                 # chatbot Vite (src/, tests/)
-└── docker-compose.yaml       # backend, cv-worker, frontend
+├── .github/workflows/ci.yml  # CI
+└── docker-compose.yaml       # migrate, ocr-model-init, backend, cv-worker, frontend
 ```
 
 ---
@@ -728,7 +784,8 @@ Trong [config.py](backend/app/core/config.py) (đặt qua biến môi trường 
 | `agent_max_peer_requests` | 1 | Số đề nghị làm lại Orchestrator chuyển cho mỗi cặp agent |
 | `agent_max_retries` | 1 | Số lần thử lại một agent thất bại |
 | `matching_low_fit_threshold` | 60 | Điểm cao nhất dưới ngưỡng này thì Matching có thể đề nghị tìm lại |
-| `recommendation_reviewer_mode` | `llm_always` | `llm_always`, `llm_on_issue` (chỉ gọi LLM khi có lỗi) hoặc `rules` |
+| `recommendation_reviewer_mode` | `llm_always` | `llm_always`, `llm_on_issue` (chỉ gọi LLM khi có lỗi hoặc kết quả yếu) hoặc `rules` |
+| `reviewer_max_steps` | 4 | Số bước trong vòng lặp của Reviewer (các lần xem xét cộng quyết định cuối) |
 | `recommendation_max_revisions` | 1 | Số lần Reviewer có thể gửi lại mỗi agent |
 | `recommendation_max_matches` | 5 | Số việc tìm được tối đa đem so khớp |
 | `recommendation_min_usable_jds` | 3 | Số JD đủ dữ liệu tối thiểu |
@@ -744,7 +801,8 @@ Trong [config.py](backend/app/core/config.py) (đặt qua biến môi trường 
 pytest -m "not integration"                    # unit, API, graph (LLM giả lập)
 pytest -m integration                          # cần PostgreSQL thật
 pytest tests/unit/test_agent_criteria.py       # 4 tiêu chí agent
-pytest tests/graph/test_agent_interactions.py  # UC1–UC7: trao đổi giữa agent, phản biện
+pytest tests/graph/test_agent_interactions.py  # UC1–UC7 (và UC3b, UC6b): trao đổi giữa agent, phản biện
+LIVE_BACKEND_URL=http://127.0.0.1:8001 pytest tests/live -m live  # smoke test chỉ đọc trên stack đang chạy
 
 # Frontend
 cd frontend && npm test
@@ -752,21 +810,23 @@ cd frontend && npm test
 
 | Bộ test | Kiểm tra |
 | --- | --- |
-| [test_agent_criteria.py](backend/tests/unit/test_agent_criteria.py) | Vòng lặp chung: LLM chọn hành động và thấy observation, chỉ hỏi LLM khi có lựa chọn, fallback khi LLM lỗi hoặc chọn sai, hành động bị từ chối, bước cuối luôn kết thúc. Từng agent quyết định theo những gì nó quan sát; Orchestrator chỉ hỏi LLM ở điểm rẽ nhánh thật |
+| [test_agent_criteria.py](backend/tests/unit/test_agent_criteria.py) | Vòng lặp chung: LLM chọn hành động và thấy observation, chỉ hỏi LLM khi có lựa chọn, fallback khi LLM lỗi hoặc chọn sai, hành động bị từ chối (kể cả hành động kết thúc lượt), bước cuối luôn kết thúc. Từng agent quyết định theo những gì nó quan sát; Reviewer xem chi tiết trước khi gửi lại, không gửi lại được agent ngoài danh sách, hỏi CV Agent rồi hỏi người dùng, và khi không có LLM thì luật viết câu hỏi cho kết quả yếu; Orchestrator lập kế hoạch theo mục tiêu và đầu vào sẵn có, xếp đề nghị của agent lên trước, chỉ hỏi LLM ở điểm rẽ nhánh thật và chỉ nhận ra phản biện khi đã có câu trả lời trước |
 | [test_market_insights.py](backend/tests/unit/test_market_insights.py) | Tool thị trường: đổi tên vai trò thành từ khóa tiêu đề, xu hướng theo tỷ lệ (không theo số tin), phân bổ cấp bậc, lương tách tiền tệ, các giới hạn dữ liệu. Career Advisor chọn tool bằng LLM, được báo khi vai trò không có tin, tối đa 2 vai trò, luật thay LLM, lỗi kho dữ liệu |
-| [test_agent_interactions.py](backend/tests/graph/test_agent_interactions.py) | Các use case UC1–UC7 (và UC3b) ở [mục 3.7](#37-các-use-case-trao-đổi-giữa-agent), gồm 8 kịch bản phản biện của người dùng (đồng ý, đồng ý một phần, chưa đồng ý cho cả 5 phần) |
-| [test_recommendation_workflow.py](backend/tests/graph/test_recommendation_workflow.py) | Thứ tự kế hoạch, hỏi lại khi thiếu đầu vào, vòng phản hồi của Reviewer và giới hạn số lần sửa, hội thoại nhiều lượt với mã J, phản biện trong cùng cuộc trò chuyện, RunService chạy nền |
-| [test_api_security.py](backend/tests/api/test_api_security.py) | Assistant API: 202 và poll kết quả, kiểm tra đầu vào, người khác không xem hay xóa được lượt chạy, cuộc trò chuyện, CV |
-| [frontend/tests/](frontend/tests/) | Danh sách agent, ghép câu hỏi với câu trả lời giữa agent, hiển thị phản biện, chấm lại điểm, nhu cầu thị trường, số liệu thị trường (xu hướng, cấp bậc, lương, giới hạn) |
+| [test_agent_interactions.py](backend/tests/graph/test_agent_interactions.py) | Các use case UC1–UC7 (và UC3b, UC6b) ở [mục 3.7](#37-các-use-case-trao-đổi-giữa-agent), gồm 7 kịch bản phản biện phủ cả 5 phần bị phản biện (có đồng ý, đồng ý một phần và chưa đồng ý) và một kịch bản tên địa điểm không bị nhầm là phản biện |
+| [test_recommendation_workflow.py](backend/tests/graph/test_recommendation_workflow.py) | Thứ tự kế hoạch, hỏi lại khi thiếu đầu vào, vòng phản hồi của Reviewer và giới hạn số lần sửa, kết quả yếu kết thúc bằng câu hỏi cho người dùng, lượt chạy chạm giới hạn số bước, hội thoại nhiều lượt với mã J, phản biện trong cùng cuộc trò chuyện, RunService chạy nền, lượt đang chạy mà mất process được báo `RUN_INTERRUPTED`, duyệt thư (một lần, chỉ thư của mình, có lưu) và Orchestrator giữ thư đã duyệt trừ khi được yêu cầu viết lại |
+| [test_api_security.py](backend/tests/api/test_api_security.py) | Assistant API: 202 và poll kết quả, kiểm tra đầu vào, người khác không xem, xóa hay duyệt thư được lượt chạy, cuộc trò chuyện, CV |
+| [frontend/tests/](frontend/tests/) | Danh sách agent, ghép câu hỏi với câu trả lời giữa agent, hiển thị phản biện, chấm lại điểm, nhu cầu thị trường, số liệu thị trường (xu hướng, cấp bậc, lương, giới hạn), nút Duyệt và nhãn Đã duyệt của thư; kiểm tra tệp CV (tối đa 5 ảnh, không trộn PDF với ảnh); màu điểm và nhóm bằng chứng |
 
-Toàn bộ test dùng LLM giả lập theo kịch bản nên không tốn chi phí gọi API. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) chạy các bộ test này trên mỗi lần push.
+Toàn bộ test dùng LLM giả lập theo kịch bản nên không tốn chi phí gọi API. CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) chạy trên mỗi lần push lên `main` và mỗi pull request: test backend (`-m "not integration"`), test với PostgreSQL thật kèm `dbt build`, test và build frontend.
 
 ## 11. Giới hạn hiện tại
 
 - Chưa có đánh giá end-to-end với LLM thật cho workflow mới; độ chính xác khi Orchestrator phân loại yêu cầu tiếng Việt (kể cả nhận ra phản biện) chưa được đo. Bộ đánh giá thực nghiệm (`backend/evals/`, không nằm trong repo) viết cho kiến trúc trước, cần chuyển sang workflow Orchestrator.
 - Phán quyết với phản biện dựa trên bằng chứng các agent thu được và các ngưỡng cố định (điểm chênh ít nhất 3, nhu cầu dưới 3 tin), chưa được hiệu chỉnh bằng phản hồi của người dùng thật.
 - Tool thị trường chỉ thấy khoảng 5 tháng tin đăng, khớp vai trò theo tiêu đề tin (bỏ sót tin đặt tên khác), và lương chủ yếu từ tin quốc tế. Số liệu đủ cho xu hướng ngắn hạn, không đủ để dự báo dài hạn; câu trả lời về nhiều năm tới chỉ là nhận định.
-- Agent chỉ trao đổi theo các kênh đã thiết kế (Matching và Cover Letter Writer hỏi CV Agent, Career Advisor hỏi Job Search, Matching đề nghị Job Search tìm lại qua Orchestrator); chưa có giao tiếp tự do giữa mọi cặp agent.
+- Agent chỉ trao đổi theo các kênh đã thiết kế (Matching, Cover Letter Writer và Reviewer hỏi CV Agent, Career Advisor hỏi Job Search, Matching đề nghị Job Search tìm lại qua Orchestrator); chưa có giao tiếp tự do giữa mọi cặp agent.
+- Câu hỏi cho người dùng khi kết quả yếu chỉ là một câu trong câu trả lời. Lượt sau hiểu câu trả lời của người dùng qua lịch sử hội thoại; chưa có trạng thái "đang chờ người dùng trả lời" riêng, và workflow không tạm dừng giữa chừng để chờ. Ngưỡng 50 điểm để coi kết quả là yếu là ngưỡng cố định, chưa được hiệu chỉnh.
+- Duyệt thư chỉ ghi nhận lựa chọn của người dùng: chưa có nút gửi thư hay tải tệp, và chưa bỏ duyệt được. Viết lại thư cho một việc đã duyệt tạo bản mới chưa duyệt; bản cũ vẫn giữ trạng thái đã duyệt.
 - Reviewer kiểm tra chất lượng kết quả, không kiểm tra kế hoạch có đúng ý người dùng hay không. Orchestrator hiểu nhầm thì người dùng phải nhắn lại (hoặc phản biện).
 - Không có streaming; câu trả lời hiện khi Orchestrator tổng hợp xong, trước đó chỉ thấy tiến trình và các cuộc trao đổi giữa agent.
 - Trạng thái lượt đang chạy nằm trong bộ nhớ một process (uvicorn 1 worker); khởi động lại server giữa chừng thì lượt đó thành `RUN_INTERRUPTED`.

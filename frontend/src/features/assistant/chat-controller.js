@@ -1,4 +1,5 @@
 import {
+  approveCoverLetter,
   deleteAssistantThread,
   getAssistantRun,
   getAssistantThread,
@@ -561,6 +562,41 @@ export function createChatController({ getUserId }) {
     }
   }
 
+  async function approveLetter(runId, button) {
+    const run = runs.find((item) => item.run_id === runId);
+    const letter = run?.result?.cover_letter;
+    if (!letter || run.cover_letter_approved_at) {
+      return;
+    }
+    const warnings = letter.grounding_warnings?.length ?? 0;
+    if (warnings) {
+      const confirmed = await confirmAction({
+        title: "Duyệt thư ứng tuyển?",
+        message: `Thư còn ${warnings} điểm chưa đối chiếu được với CV (mục "Cần kiểm tra lại"). Bạn vẫn muốn duyệt?`,
+        confirmLabel: "Vẫn duyệt",
+        tone: "primary",
+      });
+      if (!confirmed) {
+        return;
+      }
+    }
+    const ticket = generation;
+    button.disabled = true;
+    try {
+      const approved = await approveCoverLetter(runId);
+      if (ticket !== generation) {
+        return;
+      }
+      if (approved) {
+        updateRun(approved);
+      }
+      showToast("Đã duyệt thư ứng tuyển.");
+    } catch (error) {
+      button.disabled = false;
+      showToast(error?.message || "Không thể duyệt thư ứng tuyển.", { tone: "danger" });
+    }
+  }
+
   function bindEvents() {
     el.form.addEventListener("submit", (event) => {
       event.preventDefault();
@@ -630,7 +666,7 @@ export function createChatController({ getUserId }) {
       }
     });
 
-    // Buttons inside answers: attach a CV, copy a letter, retry.
+    // Buttons inside answers: attach a CV, copy or approve a letter, retry.
     document.addEventListener("click", (event) => {
       if (event.target.closest('[data-action="attach"]')) {
         el.fileInput.click();
@@ -639,6 +675,11 @@ export function createChatController({ getUserId }) {
       const copy = event.target.closest("[data-copy-letter]");
       if (copy) {
         void copyLetter(copy.dataset.copyLetter);
+        return;
+      }
+      const approve = event.target.closest("[data-approve-letter]");
+      if (approve) {
+        void approveLetter(approve.dataset.approveLetter, approve);
         return;
       }
       const retry = event.target.closest("[data-retry]");

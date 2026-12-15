@@ -323,6 +323,7 @@ class Workflow:
         market: Any = None,
         orchestrator_mode: str = "llm",
         max_peer_requests: int = 1,
+        orchestrator_max_steps: int = 30,
         **options: Any,
     ) -> None:
         self.cv_repository = FakeCVRepository()
@@ -337,6 +338,7 @@ class Workflow:
             llm=orchestrator_llm,
             mode=orchestrator_mode,  # type: ignore[arg-type]
             max_peer_requests=max_peer_requests,
+            max_steps=orchestrator_max_steps,
         )
         self.nodes = RecommendationNodes(
             cv_agent=CVAgent(

@@ -464,16 +464,23 @@ function renderCareerPlan(plan, demand, outlook) {
   `;
 }
 
-function renderCoverLetter(letter, runId) {
+function renderCoverLetter(letter, run) {
   if (!letter) {
     return "";
   }
+  const runId = escapeHtml(run.run_id);
   const warnings = list(letter.grounding_warnings, "answer-list is-warning");
+  const approval = run.cover_letter_approved_at
+    ? `<span class="badge tone-good">${icon("check", "icon-sm")}Đã duyệt</span>`
+    : `<button class="btn btn-primary btn-xs" type="button" data-approve-letter="${runId}">${icon("check", "icon-sm")}Duyệt</button>`;
   return `
-    <div class="answer-card answer-letter">
+    <div class="answer-card answer-letter${run.cover_letter_approved_at ? " is-approved" : ""}">
       <div class="answer-card-head">
         <strong>${escapeHtml(letter.subject)}</strong>
-        <button class="btn btn-secondary btn-xs" type="button" data-copy-letter="${escapeHtml(runId)}">${icon("copy", "icon-sm")}Sao chép</button>
+        <div class="answer-letter-actions">
+          <button class="btn btn-secondary btn-xs" type="button" data-copy-letter="${runId}">${icon("copy", "icon-sm")}Sao chép</button>
+          ${approval}
+        </div>
       </div>
       <pre class="answer-letter-text">${escapeHtml(letter.full_text)}</pre>
       ${warnings ? `<h4 class="answer-subtitle">Cần kiểm tra lại</h4>${warnings}` : ""}
@@ -738,7 +745,7 @@ export function renderAnswer(run) {
     )}
     ${section("Nhận xét CV", renderCvReview(result.cv_review), { iconName: "pen" })}
     ${section("Lộ trình nghề nghiệp", renderCareerPlan(result.career_plan, result.market_demand, result.market_outlook), { iconName: "trend" })}
-    ${section("Thư ứng tuyển", renderCoverLetter(result.cover_letter, run.run_id), { iconName: "mail" })}
+    ${section("Thư ứng tuyển", renderCoverLetter(result.cover_letter, run), { iconName: "mail" })}
     ${section("Kỹ năng cần bổ sung", renderSkillGaps(result.skill_gaps), { iconName: "layers" })}
     ${section("Cải thiện CV", list(result.cv_improvements), { iconName: "pen" })}
     ${section("Bước tiếp theo", nextSteps, { iconName: "list-check" })}
@@ -812,5 +819,6 @@ export function renderKey(run) {
     run?.steps?.map((step) => [step.status, step.runs]),
     (run?.messages ?? []).length,
     Boolean(run?.result),
+    run?.cover_letter_approved_at ?? null,
   ]);
 }

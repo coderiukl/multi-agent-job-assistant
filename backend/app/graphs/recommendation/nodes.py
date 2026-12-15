@@ -14,6 +14,10 @@ callback that runs another agent and posts the exchange to the log:
   for these skills?)
 * Matching -> Job Search: ``feedback`` (search again, these jobs fit poorly),
   which the Orchestrator honours or declines.
+* Reviewer -> CV Agent: ``query`` / ``answer`` (does the CV support a
+  requirement a match counted as missing, or a detail of the letter?)
+* Reviewer -> user: ``query`` when the results are weak and only the user
+  can improve them; the question is added to the answer.
 * User -> the agent that produced a disputed result: ``critique``, answered
   with an ``answer`` that accepts, partially accepts or rejects it.
 """
@@ -36,7 +40,12 @@ from app.agents.orchestrator_agent import (
     request_key,
     runnable_goals,
 )
-from app.agents.reviewer_agent import ReviewerAgent, ReviewerView
+from app.agents.reviewer_agent import (
+    ReviewerAgent,
+    ReviewerView,
+    find_issues,
+    rule_user_question,
+)
 from app.core.exceptions import AppException
 from app.graphs.recommendation.state import RecommendationState
 from app.schemas.agent_protocol import MessageKind, ReportStatus
@@ -47,6 +56,7 @@ from app.schemas.recommendation import (
     CRITIQUE_OWNERS,
     PIPELINE_STEPS,
     USER_GOAL_LABELS,
+    ApprovedLetter,
     CandidateProfile,
     CritiqueResponse,
     CritiqueVerdict,
@@ -85,11 +95,21 @@ AGENT_NAMES: dict[PipelineAgent, str] = {
     PipelineAgent.REVIEWER: "Reviewer",
 }
 
+# The work steps as the user reads them (an answer that stopped early).
+STEP_LABELS: dict[PipelineAgent, str] = {
+    PipelineAgent.CV: "đọc CV",
+    PipelineAgent.JOB_SEARCH: "tìm việc",
+    PipelineAgent.MATCHING: "so khớp CV với việc",
+    PipelineAgent.CAREER_ADVISOR: "lập lộ trình nghề nghiệp",
+    PipelineAgent.COVER_LETTER_WRITER: "viết thư ứng tuyển",
+}
+
 MISSING_INPUT_TEXT = {
     "cv": "CV",
     "job_description": "JD hoặc công việc cụ thể",
     "search_topic": "loại công việc muốn tìm",
     "previous_result": "kết quả trước để xem lại",
+    "letter_rewrite": "xác nhận viết bản mới cho thư đã duyệt",
 }
 
 WORKERS = frozenset(
@@ -167,6 +187,14 @@ def resolve_target_jobs(
     for job in targets:
         unique.setdefault(job.job_id, job)
     return list(unique.values())
+
+
+def approved_letter_for(
+    targets: Sequence[JobPosting], letters: Sequence[ApprovedLetter]
+) -> ApprovedLetter | None:
+    """The latest letter the user approved for one of the target jobs."""
+    ids = {job.job_id for job in targets}
+    return next((item for item in reversed(letters) if item.job.job_id in ids), None)
 
 
 def market_summary(
@@ -405,12 +433,19 @@ class RecommendationNodes:
             "handled_requests": handled,
         }
         if decision.finished:
+            if not set(plan) - set(completed):
+                stop_reason = "completed"
+            elif steps_taken >= self._orchestrator.max_steps:
+                stop_reason = "step_budget"
+            else:
+                stop_reason = "early"
             return {
                 **result,
                 **outbox.update(),
                 "completed_steps": completed,
                 "next_agent": None,
                 "finish_reason": decision.reason,
+                "stop_reason": stop_reason,
             }
 
         agent = option.agent
@@ -463,9 +498,11 @@ class RecommendationNodes:
                 history=state.get("history") or [],
                 previous_jobs=previous,
                 previous=previous_result,
+                approved_letters=state.get("approved_letters") or [],
             )
         )
         targets = resolve_target_jobs(analysis, request, previous, previous_result)
+        approved = approved_letter_for(targets, state.get("approved_letters") or [])
         aspect = analysis.critique_aspect
         goals, missing = runnable_goals(
             analysis.goals,
@@ -474,6 +511,10 @@ class RecommendationNodes:
             has_topic=bool(analysis.search_query or analysis.target_role),
             has_previous=previous_result is not None,
             critique_aspect=aspect,
+            # The user settled on a letter for this job: ask before replacing
+            # it, unless the message asks for a new version.
+            letter_approved=approved is not None
+            and not analysis.rewrite_approved_letter,
         )
         analysis = analysis.model_copy(update={"missing_inputs": missing})
         critique_planned = UserGoal.CRITIQUE in goals and aspect is not None
@@ -508,6 +549,7 @@ class RecommendationNodes:
                 "plan": [step.value for step in plan],
                 "missing_inputs": [item.value for item in missing],
                 "target_jobs": [job.title for job in targets],
+                "approved_letter_job": approved.job.title if approved else None,
                 "critique_aspect": aspect.value if aspect else None,
                 "source": analysis.source,
             },
@@ -1474,19 +1516,15 @@ class RecommendationNodes:
     # ------------------------------------------------------------------
     # Reviewer Agent
     # ------------------------------------------------------------------
-    async def review(self, state: RecommendationState) -> dict[str, Any]:
-        outbox = PipelineOutbox(state)
-        order, _feedback = work_order(outbox.messages, PipelineAgent.REVIEWER)
-        reviews = list(state.get("reviews") or [])
-        counts = dict(state.get("revision_counts") or {})
+    def _reviewer_view(self, state: RecommendationState) -> ReviewerView:
+        reviews = state.get("reviews") or []
+        counts = state.get("revision_counts") or {}
         cv_profile = state.get("cv_profile")
-        completeness = state.get("cv_completeness") or (
-            assess_completeness(cv_profile) if cv_profile else None
-        )
-
-        view = ReviewerView(
+        analysis = state.get("analysis")
+        return ReviewerView(
             round=len(reviews) + 1,
-            completeness=completeness,
+            completeness=state.get("cv_completeness")
+            or (assess_completeness(cv_profile) if cv_profile else None),
             candidate=state.get("candidate_profile"),
             search_rounds=state.get("search_rounds") or [],
             parsed_jobs=state.get("parsed_jobs") or [],
@@ -1497,35 +1535,76 @@ class RecommendationNodes:
             },
             min_usable_jds=self._min_usable_jds,
             plan=state.get("plan") or [],
-            request=(state.get("analysis").summary if state.get("analysis") else ""),
+            request=analysis.summary if analysis else "",
             cover_letter=state.get("cover_letter"),
             agent_errors=state.get("agent_errors") or {},
         )
-        decision = await self._reviewer.review(view)
+
+    async def review(self, state: RecommendationState) -> dict[str, Any]:
+        outbox = PipelineOutbox(state)
+        order, _feedback = work_order(outbox.messages, PipelineAgent.REVIEWER)
+        reviews = list(state.get("reviews") or [])
+        counts = dict(state.get("revision_counts") or {})
+        cv_profile = state.get("cv_profile")
+        box = {"profile": cv_profile} if cv_profile is not None else {}
+
+        decision = await self._reviewer.review(
+            self._reviewer_view(state),
+            ask_cv=(
+                self._cv_consultant(state, outbox, PipelineAgent.REVIEWER, box)
+                if cv_profile is not None
+                else None
+            ),
+        )
         reviews.append(decision)
         issues = [
             {"target": issue.target.value, "code": issue.code, "message": issue.message}
             for issue in decision.issues
         ]
+        data: dict[str, Any] = {
+            "round": decision.round,
+            "approved": decision.approved,
+            "source": decision.source.value,
+            "issues": issues,
+            "checks": decision.checks,
+            "decisions": decision.trace,
+        }
+        update: dict[str, Any] = {"reviews": reviews}
+        if box and box["profile"] is not cv_profile:
+            update["cv_profile"] = box["profile"]
+            update["cv_completeness"] = assess_completeness(box["profile"])
 
         if decision.approved or decision.target is None:
+            if decision.user_question:
+                # Weak results only the user can improve: the question goes
+                # to the user with the answer.
+                outbox.post(
+                    sender=PipelineAgent.REVIEWER,
+                    receiver=PipelineAgent.USER,
+                    kind=MessageKind.QUERY,
+                    content=decision.user_question,
+                    status=ReportStatus.NEEDS_INPUT,
+                    reply_to=order.seq if order else None,
+                    data={"reason": decision.reason, "source": decision.source.value},
+                )
             outbox.post(
                 sender=PipelineAgent.REVIEWER,
                 receiver=PipelineAgent.ORCHESTRATOR,
                 kind=MessageKind.RESULT,
-                content=f"Chất lượng đạt yêu cầu. {decision.reason}",
-                status=ReportStatus.OK,
+                content=(
+                    f"Kết quả còn yếu, cần người dùng định hướng. {decision.reason}"
+                    if decision.user_question
+                    else f"Chất lượng đạt yêu cầu. {decision.reason}"
+                )[:2_000],
+                status=(
+                    ReportStatus.NEEDS_INPUT if decision.user_question else ReportStatus.OK
+                ),
                 reply_to=order.seq if order else None,
-                data={
-                    "round": decision.round,
-                    "approved": True,
-                    "source": decision.source.value,
-                    "issues": issues,
-                },
+                data={**data, "user_question": decision.user_question},
             )
             return {
+                **update,
                 **outbox.update(),
-                "reviews": reviews,
                 "next_agent": PipelineAgent.ORCHESTRATOR,
                 "completed_steps": mark_done(
                     state.get("completed_steps"), PipelineAgent.REVIEWER
@@ -1542,22 +1621,90 @@ class RecommendationNodes:
             status=ReportStatus.LOW_QUALITY,
             reply_to=order.seq if order else None,
             data={
-                "round": decision.round,
-                "approved": False,
-                "source": decision.source.value,
-                "issues": issues,
+                **data,
                 "job_ids": decision.job_ids,
                 "search_query": decision.search_query,
             },
         )
+        completed = mark_stale(state.get("completed_steps"), target)
         return {
+            **update,
             **outbox.update(),
-            "reviews": reviews,
             "revision_counts": counts,
             "next_agent": target,
             # The target and everything that depends on it must run again.
-            "completed_steps": mark_stale(state.get("completed_steps"), target),
+            "completed_steps": completed,
         }
+
+    # ------------------------------------------------------------------
+    # Orchestrator: weak results and limits
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _unfinished(state: RecommendationState) -> list[str]:
+        """The planned work steps that did not finish, as the user reads them."""
+        done = set(state.get("completed_steps") or [])
+        return [
+            STEP_LABELS[step]
+            for step in state.get("plan") or []
+            if step in STEP_LABELS and step not in done
+        ]
+
+    def _limitations(self, state: RecommendationState) -> list[str]:
+        """Why the answer may be incomplete: a limit the run stopped at."""
+        stop = state.get("stop_reason")
+        left = self._unfinished(state)
+        if stop == "step_budget":
+            unchecked = PipelineAgent.REVIEWER in (
+                state.get("plan") or []
+            ) and PipelineAgent.REVIEWER not in (state.get("completed_steps") or [])
+            return [
+                "Mình đã dùng hết số bước xử lý cho một tin nhắn nên dừng ở đây; "
+                "kết quả trên là phần đã hoàn thành"
+                + (f" (chưa xong: {', '.join(left)})" if left else "")
+                + (" và chưa được kiểm tra chất lượng lần cuối" if unchecked else "")
+                + "."
+            ]
+        if stop == "early" and left:
+            return [
+                f"Mình dừng trước bước {', '.join(left)} vì bước trước không có "
+                "kết quả dùng được."
+            ]
+        return []
+
+    @staticmethod
+    def _letter_notes(state: RecommendationState) -> list[str]:
+        """A new letter for a job whose letter the user approved: the
+        approved one stays in the earlier message."""
+        job = state.get("cover_letter_job")
+        if state.get("cover_letter") is None or job is None:
+            return []
+        if approved_letter_for([job], state.get("approved_letters") or []) is None:
+            return []
+        return [
+            f"Bạn đã duyệt một thư cho {job.title} ở tin nhắn trước; bản đó vẫn "
+            "được giữ nguyên. Bản mới dưới đây chưa được duyệt, bạn bấm Duyệt "
+            "nếu chọn bản này."
+        ]
+
+    def _follow_up_question(self, state: RecommendationState) -> str | None:
+        """The one question that lets the user steer the next message, when
+        the results are weak or the run stopped at a limit."""
+        analysis = state.get("analysis")
+        if analysis is not None and analysis.missing_inputs:
+            return None  # the answer already asks for the missing input
+        reviews = state.get("reviews") or []
+        last = reviews[-1] if reviews else None
+        if last is not None and last.approved and last.user_question:
+            return last.user_question
+        if state.get("stop_reason") not in ("step_budget", "early"):
+            return None
+        # The Reviewer did not get to ask: the same rules ask instead.
+        view = self._reviewer_view(state)
+        question = rule_user_question(view, find_issues(view))
+        if question is not None:
+            return question
+        left = self._unfinished(state)
+        return f"Bạn có muốn mình làm tiếp phần {', '.join(left)} không?" if left else None
 
     # ------------------------------------------------------------------
     # Orchestrator: the answer (AnswerComposer tool)
@@ -1606,6 +1753,8 @@ class RecommendationNodes:
             critique_responses=state.get("critique_responses") or [],
             exchanges=agent_exchanges(outbox.messages),
             agent_errors=state.get("agent_errors") or {},
+            limitations=[*self._limitations(state), *self._letter_notes(state)],
+            follow_up_question=self._follow_up_question(state),
         )
         outbox.post(
             sender=PipelineAgent.ORCHESTRATOR,
@@ -1619,6 +1768,8 @@ class RecommendationNodes:
                 "job_listings": len(result.job_listings),
                 "critique_responses": len(result.critique_responses),
                 "generated_by": result.generated_by,
+                "stop_reason": state.get("stop_reason"),
+                "follow_up_question": result.follow_up_question,
             },
         )
         return {

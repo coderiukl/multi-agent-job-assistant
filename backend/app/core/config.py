@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     recommendation_reviewer_mode: Literal["llm_always", "llm_on_issue", "rules"] = (
         "llm_always"
     )
+    # The Reviewer's loop: looks (inspect a match or a job, check the request
+    # fit, read the letter, ask the CV Agent) plus the decision.
+    reviewer_max_steps: int = Field(default=4, ge=1, le=8)
     recommendation_run_timeout_seconds: float = Field(default=900.0, gt=0, le=3600)
 
     openai_api_key: str | None = Field(default=None, repr=False)

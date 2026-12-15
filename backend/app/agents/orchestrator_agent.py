@@ -38,6 +38,7 @@ from app.schemas.agent_protocol import DecisionSource, ReportStatus
 from app.schemas.recommendation import (
     PIPELINE_STEPS,
     STEP_DEPENDENCIES,
+    ApprovedLetter,
     ConversationTurn,
     CritiqueAspect,
     FinalRecommendation,
@@ -134,6 +135,7 @@ class RequestContext:
     history: Sequence[ConversationTurn] = field(default_factory=tuple)
     previous_jobs: Sequence[JobPosting] = field(default_factory=tuple)
     previous: FinalRecommendation | None = None
+    approved_letters: Sequence[ApprovedLetter] = field(default_factory=tuple)
 
 
 # --------------------------------------------------------------------------
@@ -147,7 +149,10 @@ def goal_inputs_missing(
     has_topic: bool,
     has_previous: bool = False,
     critique_aspect: CritiqueAspect | None = None,
+    letter_approved: bool = False,
 ) -> list[MissingInput]:
+    """letter_approved: the user already approved a letter for the target
+    job and did not ask for a new version."""
     missing: list[MissingInput] = []
     if goal == UserGoal.CRITIQUE:
         if not has_previous:
@@ -178,6 +183,8 @@ def goal_inputs_missing(
         missing.append(MissingInput.CV)
     if goal in {UserGoal.MATCH_JOB, UserGoal.COVER_LETTER} and not has_target_job:
         missing.append(MissingInput.JOB_DESCRIPTION)
+    if goal == UserGoal.COVER_LETTER and has_target_job and letter_approved:
+        missing.append(MissingInput.LETTER_REWRITE)
     if goal in {UserGoal.SEARCH_JOBS, UserGoal.CAREER_PLAN} and not (
         has_cv or has_topic
     ):
@@ -193,6 +200,7 @@ def runnable_goals(
     has_topic: bool,
     has_previous: bool = False,
     critique_aspect: CritiqueAspect | None = None,
+    letter_approved: bool = False,
 ) -> tuple[list[UserGoal], list[MissingInput]]:
     """Goals the agents can work on now, and the inputs the others lack."""
     runnable: list[UserGoal] = []
@@ -205,6 +213,7 @@ def runnable_goals(
             has_topic=has_topic,
             has_previous=has_previous,
             critique_aspect=critique_aspect,
+            letter_approved=letter_approved,
         )
         if lacking:
             missing.extend(item for item in lacking if item not in missing)
@@ -268,7 +277,16 @@ def _has_any(folded: str, words: Sequence[str]) -> bool:
 GOAL_KEYWORDS: tuple[tuple[UserGoal, tuple[str, ...]], ...] = (
     (
         UserGoal.COVER_LETTER,
-        ("thu ung tuyen", "cover letter", "thu xin viec", "motivation letter"),
+        (
+            "thu ung tuyen",
+            "cover letter",
+            "thu xin viec",
+            "motivation letter",
+            "viet thu",
+            "viet lai thu",
+            "sua thu",
+            "sua lai thu",
+        ),
     ),
     (
         UserGoal.MATCH_JOB,
@@ -320,6 +338,21 @@ GOAL_KEYWORDS: tuple[tuple[UserGoal, tuple[str, ...]], ...] = (
 )
 
 # Words of someone disputing the previous answer.
+# The user asks for another version of a letter ("viết lại thư cho J2").
+REWRITE_MARKERS = (
+    "viet lai",
+    "lam lai",
+    "sua lai",
+    "sua thu",
+    "chinh lai",
+    "ban moi",
+    "ban khac",
+    "thu moi",
+    "thu khac",
+    "thay the",
+    "rewrite",
+)
+
 CRITIQUE_MARKERS = (
     # Not a bare "sai": "Sài Gòn" folds to "sai gon".
     "sai roi",
@@ -582,6 +615,8 @@ def rule_analysis(context: RequestContext) -> RequestAnalysisDraft:
         claimed_skills=(
             rule_claimed_skills(message, context.previous) if aspect is not None else []
         ),
+        rewrite_approved_letter=bool(context.approved_letters)
+        and _has_any(folded, REWRITE_MARKERS),
     )
 
 
@@ -591,6 +626,17 @@ def format_history(history: Sequence[ConversationTurn]) -> str:
     return "\n".join(
         f"User: {turn.user[:300]}\nAssistant: {turn.assistant[:400]}"
         for turn in history[-4:]
+    )
+
+
+def format_approved_letters(letters: Sequence[ApprovedLetter]) -> str:
+    if not letters:
+        return "(none)"
+    return "\n".join(
+        f"- {letter.job.title}"
+        + (f" | {letter.job.company}" if letter.job.company else "")
+        + f" (subject: {letter.subject[:120]})"
+        for letter in letters[-5:]
     )
 
 
@@ -814,6 +860,10 @@ class OrchestratorAgent:
     def max_peer_requests(self) -> int:
         return self._max_peer_requests
 
+    @property
+    def max_steps(self) -> int:
+        return self._max_steps
+
     # ------------------------------------------------------------------
     # Understanding the request
     # ------------------------------------------------------------------
@@ -827,6 +877,7 @@ class OrchestratorAgent:
             history=context.history,
             previous_jobs=context.previous_jobs,
             previous=context.previous,
+            approved_letters=context.approved_letters,
         )
         draft = await self._ask_llm(context) if message else None
         source = "llm"
@@ -865,6 +916,7 @@ class OrchestratorAgent:
                 "history": format_history(context.history),
                 "previous_answer": format_previous_answer(context.previous),
                 "previous_jobs": format_previous_jobs(context.previous_jobs),
+                "approved_letters": format_approved_letters(context.approved_letters),
                 "message": context.message[:MAX_MESSAGE_CHARS],
             }
         )

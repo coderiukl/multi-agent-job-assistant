@@ -33,16 +33,20 @@ from app.agents.orchestrator_agent import (
     rule_analysis,
     runnable_goals,
 )
+from app.agents.reviewer_agent import ReviewerAgent, ReviewerView
 from app.schemas.agent_protocol import DecisionSource, MessageKind, ReportStatus
 from app.schemas.recommendation import (
     CritiqueAspect,
     CVEvidenceAnswer,
     FinalRecommendation,
     FoundJob,
+    JobMatchOutcome,
     JobPosting,
+    MatchOutcomeStatus,
     MissingInput,
     PipelineAgent,
     PipelineMessage,
+    ReviewTarget,
     SkillDemand,
     UserGoal,
 )
@@ -55,6 +59,7 @@ from tests.conftest import (
     ScriptedToolLLM,
     ai_tool_calls,
     make_cv_profile,
+    make_match_result,
     tool_call,
 )
 from tests.workflow_kit import FlaggedLetters, rich_job
@@ -217,6 +222,58 @@ async def test_loop_06_the_last_step_only_offers_actions_that_end_the_turn():
     )
 
     assert [step.action for step in outcome.steps] == ["Look", "Look", "Done"]
+
+
+class Finish(BaseModel):
+    """End the turn on a target."""
+
+    target: str
+
+
+def only_ok(action: Finish) -> None:
+    if action.target != "ok":
+        raise ActionRejected("only ok can end the turn")
+
+
+async def test_loop_07_a_rejected_end_of_turn_is_observed_and_chosen_again():
+    llm = ScriptedToolLLM(
+        [
+            ai_tool_calls(tool_call("Finish", target="bad")),
+            ai_tool_calls(tool_call("Finish", call_id="call-2", target="ok")),
+        ]
+    )
+
+    outcome = await run_tool_loop(
+        llm=llm,
+        system_prompt="s",
+        task="t",
+        tools=lambda: [ToolSpec(Finish, check=only_ok)],
+        policy=lambda available, steps: ("Finish", Finish(target="ok")),
+        max_steps=3,
+        min_choices=1,
+    )
+
+    assert [step.action for step in outcome.steps] == ["Finish", "Finish"]
+    assert outcome.steps[0].observation == "Rejected: only ok can end the turn"
+    assert outcome.args.target == "ok" and outcome.source == DecisionSource.LLM
+    assert llm.calls[1][-1].type == "tool"  # the LLM saw why
+
+
+async def test_loop_08_on_the_last_step_the_rules_end_a_rejected_turn():
+    llm = ScriptedToolLLM([ai_tool_calls(tool_call("Finish", target="bad"))])
+
+    outcome = await run_tool_loop(
+        llm=llm,
+        system_prompt="s",
+        task="t",
+        tools=lambda: [ToolSpec(Finish, check=only_ok)],
+        policy=lambda available, steps: ("Finish", Finish(target="ok")),
+        max_steps=1,
+        min_choices=1,
+    )
+
+    assert outcome.args.target == "ok"
+    assert outcome.source == DecisionSource.FALLBACK
 
 
 # --------------------------------------------------------------------------
@@ -388,6 +445,132 @@ async def test_agent_05_cover_letter_writer_revises_only_a_flagged_letter():
     assert [s.action for s in clean.outcome.steps] == ["FinishLetter"]
     assert clean.drafts == 1
     assert no_job.error == "NO_TARGET_JOB" and no_job.letter is None
+
+
+# --------------------------------------------------------------------------
+# Reviewer: looks before it decides, asks the user when results are weak
+# --------------------------------------------------------------------------
+def reviewer_view(scores, *, remaining: int = 1, jobs: int | None = None, missing=None):
+    parsed = parsed_jobs(len(scores) if jobs is None else jobs)
+    outcomes = [
+        JobMatchOutcome(
+            job_id=item.job.job_id,
+            status=MatchOutcomeStatus.SUCCESS,
+            match=make_match_result(score, job_id=item.job.job_id, missing=missing),
+        )
+        for item, score in zip(parsed, scores, strict=False)
+    ]
+    return ReviewerView(
+        round=1,
+        completeness=None,
+        candidate=None,
+        search_rounds=[],
+        parsed_jobs=parsed,
+        outcomes=outcomes,
+        remaining=dict.fromkeys(ReviewTarget, remaining),
+        plan=[A.CV, A.JOB_SEARCH, A.MATCHING, A.REVIEWER],
+        request="Gợi ý việc phù hợp với CV",
+    )
+
+
+async def test_agent_06_reviewer_inspects_a_match_before_sending_it_back():
+    view = reviewer_view([72, 70, 68], missing=["Docker"])
+    llm = ScriptedToolLLM(
+        [
+            ai_tool_calls(tool_call("InspectMatch", job_ref="J1")),
+            ai_tool_calls(
+                tool_call(
+                    "RequestRevision",
+                    call_id="call-2",
+                    target="matching_agent",
+                    reason="J1 thiếu Docker nhưng điểm vẫn cao, chấm lại.",
+                    job_refs=["J1"],
+                )
+            ),
+        ]
+    )
+
+    decision = await ReviewerAgent(llm=llm).review(view)
+
+    assert [step["action"] for step in decision.trace] == ["InspectMatch", "RequestRevision"]
+    assert {step["source"] for step in decision.trace} == {"llm"}
+    assert not decision.approved and decision.target == ReviewTarget.MATCHING
+    assert decision.job_ids == [view.parsed_jobs[0].job.job_id]
+    # What the Reviewer saw: the requirement-by-requirement evidence.
+    observation = llm.calls[1][-1].content
+    assert "] Docker -> no CV evidence" in observation and "score 72" in observation
+    assert decision.checks and decision.checks[0].startswith("Xem so khớp J1")
+
+
+async def test_agent_07_reviewer_cannot_send_back_an_agent_that_is_not_allowed():
+    view = reviewer_view([72, 70, 68])  # complete CV: nothing to re-read
+    llm = ScriptedToolLLM(
+        [
+            ai_tool_calls(
+                tool_call("RequestRevision", target="cv_agent", reason="Đọc lại CV.")
+            ),
+            ai_tool_calls(
+                tool_call("ApproveRecommendation", call_id="call-2", reason="Kết quả ổn.")
+            ),
+        ]
+    )
+
+    decision = await ReviewerAgent(llm=llm).review(view)
+
+    assert decision.approved and decision.source == DecisionSource.LLM
+    rejected = llm.calls[1][-1].content
+    assert rejected.startswith("Rejected: cv_agent cannot be sent back now")
+
+
+async def test_agent_08_reviewer_checks_with_the_cv_agent_then_asks_the_user():
+    view = reviewer_view([42, 38, 30], remaining=0, missing=["Kubernetes"])
+    asked: list[tuple[str, list[str]]] = []
+
+    async def ask_cv(question: str, terms: list[str]):
+        asked.append((question, terms))
+        return CVEvidenceAnswer(found=False, answer="CV không có Kubernetes."), make_cv_profile()
+
+    llm = ScriptedToolLLM(
+        [
+            ai_tool_calls(
+                tool_call(
+                    "AskCVAgent", question="CV có Kubernetes không?", terms=["Kubernetes"]
+                )
+            ),
+            ai_tool_calls(
+                tool_call(
+                    "AskUserToClarify",
+                    call_id="call-2",
+                    question="Bạn có muốn mình tìm việc Backend không yêu cầu Kubernetes không?",
+                    reason="Các việc đều cần Kubernetes mà CV không có.",
+                )
+            ),
+        ]
+    )
+
+    decision = await ReviewerAgent(llm=llm).review(view, ask_cv=ask_cv)
+
+    assert asked == [("CV có Kubernetes không?", ["Kubernetes"])]
+    assert decision.approved and decision.source == DecisionSource.LLM
+    assert decision.user_question.startswith("Bạn có muốn mình tìm việc Backend")
+    names = {tool.__name__ for tool in llm.bound_tools}
+    assert {"AskUserToClarify", "ApproveRecommendation"} <= names
+    assert "RequestRevision" not in names  # no retry left
+
+
+async def test_agent_09_without_an_llm_weak_results_get_a_question_by_rule():
+    reviewer = ReviewerAgent()
+
+    low = await reviewer.review(reviewer_view([45, 40, 30], remaining=0))
+    none_found = await reviewer.review(reviewer_view([], remaining=0, jobs=0))
+    good = await reviewer.review(reviewer_view([80, 75, 72], remaining=0))
+
+    assert low.approved and low.source == DecisionSource.POLICY
+    assert "phù hợp ở mức thấp (cao nhất 45/100" in low.user_question
+    assert none_found.approved and "mở rộng tiêu chí" in none_found.user_question
+    assert good.approved and good.user_question is None
+    assert [step["action"] for step in low.trace] == ["AskUserToClarify"]
+    assert [step["action"] for step in good.trace] == ["ApproveRecommendation"]
 
 
 # --------------------------------------------------------------------------

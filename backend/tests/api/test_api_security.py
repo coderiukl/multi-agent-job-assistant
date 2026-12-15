@@ -132,7 +132,9 @@ async def test_api_03_openapi_lists_all_routes(client):
     """TC-API-03: OpenAPI schema is generated and contains every router."""
     paths = (await client.get("/openapi.json")).json()["paths"]
     for path in ("/api/v1/auth/login", "/api/v1/cvs", "/api/v1/assistant/messages",
-                 "/api/v1/assistant/runs/{run_id}", "/api/v1/assistant/threads",
+                 "/api/v1/assistant/runs/{run_id}",
+                 "/api/v1/assistant/runs/{run_id}/cover-letter/approve",
+                 "/api/v1/assistant/threads",
                  "/api/v1/jobs/search"):
         assert path in paths
     # The old conversation API was removed with its workflow.
@@ -147,6 +149,7 @@ PROTECTED = [
     ("GET", f"{API}/assistant/threads", None),
     ("POST", f"{API}/assistant/messages", {"message": "hi"}),
     ("GET", f"{API}/assistant/runs/{uuid4()}", None),
+    ("POST", f"{API}/assistant/runs/{uuid4()}/cover-letter/approve", None),
     ("DELETE", f"{API}/assistant/threads/{uuid4()}", None),
     ("GET", f"{API}/cvs/{'a' * 32}", None),
     ("DELETE", f"{API}/cvs/{'a' * 32}", None),
@@ -415,8 +418,13 @@ async def test_api_06_runs_and_threads_are_isolated_between_users(env, client):
         await client.post(f"{API}/assistant/messages", headers=bob,
                           json={"message": "Xin chào", "thread_id": thread_id}),
         await client.delete(f"{API}/assistant/threads/{thread_id}", headers=bob),
+        await client.post(f"{API}/assistant/runs/{run['run_id']}/cover-letter/approve",
+                          headers=bob),
     ]
-    assert [c.status_code for c in checks] == [404, 404, 404, 404]
+    assert [c.status_code for c in checks] == [404, 404, 404, 404, 404]
+    # Alice's greeting has no letter to approve.
+    assert (await client.post(f"{API}/assistant/runs/{run['run_id']}/cover-letter/approve",
+                              headers=alice)).status_code == 409
     assert (await client.get(f"{API}/assistant/threads", headers=bob)).json()["data"] == []
     # Alice still has it, and can delete it.
     assert (await client.delete(f"{API}/assistant/threads/{thread_id}",

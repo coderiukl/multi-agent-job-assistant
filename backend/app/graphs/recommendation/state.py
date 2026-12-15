@@ -6,6 +6,7 @@ from app.schemas.cv_analysis import CVAnalysisResult
 from app.schemas.cv_profile import CVProfile
 from app.schemas.recommendation import (
     CandidateProfile,
+    ApprovedLetter,
     ConversationTurn,
     CritiqueResponse,
     CVCompleteness,
@@ -33,6 +34,8 @@ class RecommendationState(TypedDict, total=False):
     history: list[ConversationTurn]
     previous_jobs: list[JobPosting]
     previous_result: FinalRecommendation | None
+    # Cover letters the user approved earlier in the conversation.
+    approved_letters: list[ApprovedLetter]
 
     # Orchestrator. analysis is what the user wants; plan the agents that
     # will work on it; target_jobs the jobs the user named (pasted JD, job
@@ -57,8 +60,11 @@ class RecommendationState(TypedDict, total=False):
     request_counts: dict[str, int]
     # Retries after a failure, per agent.
     retry_counts: dict[str, int]
-    # Why the Orchestrator decided to finish.
+    # Why the Orchestrator decided to finish, and how: "completed" (every
+    # planned step done), "early" (a step reported nothing usable) or
+    # "step_budget" (orchestrator_max_steps used up).
     finish_reason: str | None
+    stop_reason: str | None
 
     # CV Agent
     cv_profile: CVProfile | None

@@ -442,6 +442,7 @@ def get_recommendation_graph() -> CompiledStateGraph:
             llm=llm,
             mode=settings.recommendation_reviewer_mode,
             timeout_seconds=timeout,
+            max_steps=settings.reviewer_max_steps,
         ),
         composer=AnswerComposer(
             llm=llm,

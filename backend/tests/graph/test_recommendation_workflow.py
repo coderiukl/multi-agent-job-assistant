@@ -17,6 +17,7 @@ import pytest
 from app.schemas.agent_protocol import MessageKind, ReportStatus
 from app.schemas.recommendation import (
     AgentStepStatus,
+    MissingInput,
     PipelineAgent,
     RecommendationRunData,
     RecommendationRunStatus,
@@ -202,7 +203,56 @@ async def test_rw_10_each_target_is_sent_back_at_most_max_revisions_times():
 
     assert len(find(state, sender=A.REVIEWER, kind=K.FEEDBACK)) == 1
     assert state["reviews"][-1].approved  # accepted with notes, no endless loop
-    assert state["final_recommendation"] is not None
+    final = state["final_recommendation"]
+    # No retry left and still no usable job: the user is asked how to widen it.
+    assert "mở rộng tiêu chí" in final.follow_up_question
+    assert final.answer.endswith(final.follow_up_question)
+
+
+# --------------------------------------------------------------------------
+# Weak results and limits: the user is asked, not left with a bare answer
+# --------------------------------------------------------------------------
+async def test_rw_10b_weak_matches_end_with_a_question_from_the_reviewer():
+    jobs = [rich_job(i) for i in range(3)]
+    workflow = Workflow(store=JobStore(jobs))
+    for job in jobs:
+        workflow.matching.scores[job.job_id] = 40.0
+
+    state = await workflow.run()
+
+    question = one(state, sender=A.REVIEWER, receiver=A.USER, kind=K.QUERY)
+    assert "phù hợp ở mức thấp (cao nhất 40/100" in question.content
+    report = find(state, sender=A.REVIEWER, kind=K.RESULT)[-1]
+    assert report.status == ReportStatus.NEEDS_INPUT
+    assert report.data["user_question"] == question.content
+    final = state["final_recommendation"]
+    assert state["stop_reason"] == "completed" and final.limitations == []
+    assert final.follow_up_question == question.content
+    assert final.answer.endswith(question.content)
+    # The weak jobs are still shown.
+    assert len(final.recommended_jobs) == 3
+
+
+async def test_rw_10c_a_run_that_hits_the_step_budget_says_so_and_asks():
+    jobs = [rich_job(i) for i in range(3)]
+    workflow = Workflow(store=JobStore(jobs), orchestrator_max_steps=6)
+    for job in jobs:
+        workflow.matching.scores[job.job_id] = 40.0
+
+    state = await workflow.run("Gợi ý việc phù hợp với CV và lộ trình học để lên Senior")
+
+    assert state["stop_reason"] == "step_budget"
+    assert A.REVIEWER not in state["completed_steps"]  # stopped before the review
+    final = state["final_recommendation"]
+    assert "hết số bước xử lý" in final.limitations[0]
+    assert "chưa được kiểm tra chất lượng" in final.limitations[0]
+    # The Reviewer did not run, so its rules wrote the question.
+    assert "phù hợp ở mức thấp" in final.follow_up_question
+    assert final.limitations[0] in final.answer
+    assert final.answer.endswith(final.follow_up_question)
+    assert find(state, sender=A.ORCHESTRATOR, kind=K.FINAL)[0].data["stop_reason"] == (
+        "step_budget"
+    )
 
 
 # --------------------------------------------------------------------------
@@ -336,3 +386,108 @@ async def test_rw_16_a_stored_running_run_without_a_process_is_reported_interrup
 
     assert run.status == RecommendationRunStatus.FAILED
     assert run.error_code == "RUN_INTERRUPTED"
+
+
+async def test_rw_17_the_user_approves_a_cover_letter_once_and_only_their_own():
+    workflow = Workflow()
+    repository = MemoryRunRepository()
+    service = RecommendationRunService(graph=workflow.graph, repository=repository)
+    user, other = uuid4(), uuid4()
+
+    first = await wait_for(
+        service, user, (await service.start(user_id=user, message=RECOMMEND, cv_id=CV_ID)).run_id
+    )
+    # An answer without a letter has nothing to approve.
+    with pytest.raises(Exception) as nothing:
+        await service.approve_cover_letter(user_id=user, run_id=first.run_id)
+    assert getattr(nothing.value, "status_code", None) == 409
+
+    second = await service.start(
+        user_id=user, message="Viết thư ứng tuyển cho việc J2", thread_id=first.thread_id
+    )
+    second = await wait_for(service, user, second.run_id)
+    assert second.result.cover_letter is not None
+    assert second.cover_letter_approved_at is None
+
+    with pytest.raises(Exception) as hidden:
+        await service.approve_cover_letter(user_id=other, run_id=second.run_id)
+    assert getattr(hidden.value, "status_code", None) == 404
+
+    approved = await service.approve_cover_letter(user_id=user, run_id=second.run_id)
+    assert approved.cover_letter_approved_at is not None
+    assert repository.runs[second.run_id][1].cover_letter_approved_at == (
+        approved.cover_letter_approved_at
+    )
+    again = await service.approve_cover_letter(user_id=user, run_id=second.run_id)
+    assert again.cover_letter_approved_at == approved.cover_letter_approved_at
+    stored = await service.get(user_id=user, run_id=second.run_id)
+    assert stored.cover_letter_approved_at == approved.cover_letter_approved_at
+
+
+async def test_rw_18_the_orchestrator_keeps_an_approved_letter_unless_asked_for_a_new_one():
+    workflow = Workflow()
+    service = RecommendationRunService(graph=workflow.graph, repository=MemoryRunRepository())
+    user = uuid4()
+
+    async def say(message: str, thread_id=None, cv_id=None) -> RecommendationRunData:
+        started = await service.start(
+            user_id=user, message=message, thread_id=thread_id, cv_id=cv_id
+        )
+        return await wait_for(service, user, started.run_id)
+
+    first = await say(RECOMMEND, cv_id=CV_ID)
+    thread = first.thread_id
+    letter = await say("Viết thư ứng tuyển cho việc J2", thread)
+    await service.approve_cover_letter(user_id=user, run_id=letter.run_id)
+    written = len(workflow.cover_letter.inputs)
+
+    # The same request again: the approved letter is kept and the user asked.
+    again = await say("Viết thư ứng tuyển cho việc J2", thread)
+    assert again.status == RecommendationRunStatus.COMPLETED, again.error_message
+    assert len(workflow.cover_letter.inputs) == written
+    assert A.COVER_LETTER_WRITER not in again.plan
+    assert again.result.cover_letter is None
+    assert again.result.missing_inputs == [MissingInput.LETTER_REWRITE]
+    assert again.result.headline == "Bạn đã duyệt thư ứng tuyển cho việc này rồi."
+    assert "viết lại thư" in again.result.answer
+    assert "chưa viết được" not in again.result.answer
+    plan_note = next(
+        m for m in again.messages
+        if m.sender == A.ORCHESTRATOR and m.receiver == A.USER and m.kind == K.INFORM
+    )
+    assert plan_note.data["approved_letter_job"] == letter.result.cover_letter_job.title
+
+    # Asked for explicitly: a new letter, and the approved one is mentioned.
+    rewrite = await say("Viết lại thư cho việc J2, nhấn mạnh kinh nghiệm Python", thread)
+    assert rewrite.status == RecommendationRunStatus.COMPLETED, rewrite.error_message
+    assert len(workflow.cover_letter.inputs) == written + 1
+    assert rewrite.result.cover_letter is not None
+    assert rewrite.cover_letter_approved_at is None
+    assert any("đã duyệt" in note for note in rewrite.result.limitations)
+    assert rewrite.result.limitations[-1] in rewrite.result.answer
+
+
+def test_rw_18b_rules_read_an_explicit_rewrite_of_an_approved_letter():
+    from datetime import datetime, timezone
+
+    from app.agents.orchestrator_agent import RequestContext, rule_analysis
+    from app.schemas.recommendation import ApprovedLetter, JobPosting
+
+    approved = ApprovedLetter(
+        run_id=uuid4(),
+        job=JobPosting.from_normalized(rich_job(1)),
+        subject="Ứng tuyển",
+        approved_at=datetime.now(timezone.utc),
+    )
+
+    def flag(message: str, letters=(approved,)) -> bool:
+        context = RequestContext(message=message, has_cv=True, approved_letters=letters)
+        return rule_analysis(context).rewrite_approved_letter
+
+    assert flag("Viết lại thư cho việc J2")
+    assert flag("Cho mình bản mới của thư")
+    assert not flag("Viết thư ứng tuyển cho việc J2")
+    assert not flag("Viết lại thư cho việc J2", letters=())
+    # "viết lại thư" is still a cover letter request.
+    context = RequestContext(message="Viết lại thư cho việc J2", has_cv=True)
+    assert rule_analysis(context).goals == [UserGoal.COVER_LETTER]

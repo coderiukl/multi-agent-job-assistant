@@ -33,6 +33,7 @@ from app.schemas.recommendation import (
     AssistantMessageRequest,
     ConversationData,
     ConversationSummary,
+    ApprovedLetter,
     ConversationTurn,
     FinalRecommendation,
     JobPosting,
@@ -140,6 +141,7 @@ class _LiveRun:
     history: list[ConversationTurn]
     previous_jobs: list[JobPosting]
     previous_result: FinalRecommendation | None = None
+    approved_letters: list[ApprovedLetter] | None = None
     task: asyncio.Task[None] | None = None
 
 
@@ -183,6 +185,30 @@ def conversation_context(
     cv_id = next((run.cv_id for run in reversed(runs) if run.cv_id), None)
     previous_result = answered[-1].result if answered else None
     return history, previous_jobs, cv_id, previous_result
+
+
+def approved_letters(runs: Sequence[RecommendationRunData]) -> list[ApprovedLetter]:
+    """The cover letters the user approved in the conversation, oldest first,
+    so the Orchestrator knows which version the user settled on."""
+    letters: list[ApprovedLetter] = []
+    for run in runs:
+        result = run.result
+        if (
+            run.cover_letter_approved_at is None
+            or result is None
+            or result.cover_letter is None
+            or result.cover_letter_job is None
+        ):
+            continue
+        letters.append(
+            ApprovedLetter(
+                run_id=run.run_id,
+                job=result.cover_letter_job,
+                subject=result.cover_letter.subject,
+                approved_at=run.cover_letter_approved_at,
+            )
+        )
+    return letters
 
 
 class RecommendationRunService:
@@ -248,6 +274,7 @@ class RecommendationRunService:
             history=history,
             previous_jobs=previous_jobs,
             previous_result=previous_result,
+            approved_letters=approved_letters(earlier),
         )
         self._live[data.run_id] = live
         await self._repository.save(user_id=user_id, run=data)
@@ -271,6 +298,34 @@ class RecommendationRunService:
                 resource="Recommendation run", identifier=run_id
             )
         return self._settle_orphan(stored.run)
+
+    async def approve_cover_letter(
+        self, *, user_id: UUID, run_id: UUID
+    ) -> RecommendationRunData:
+        """Record that the user approved the cover letter of a finished
+        answer. Approving again keeps the first time."""
+        run = await self.get(user_id=user_id, run_id=run_id)
+        if (
+            run.status != RecommendationRunStatus.COMPLETED
+            or run.result is None
+            or run.result.cover_letter is None
+        ):
+            raise AppException(
+                status_code=409,
+                code="COVER_LETTER_NOT_AVAILABLE",
+                message="Câu trả lời này không có thư ứng tuyển để duyệt.",
+            )
+        if run.cover_letter_approved_at is not None:
+            return run
+        now = utc_now()
+        approved = run.model_copy(
+            update={"cover_letter_approved_at": now, "updated_at": now}
+        )
+        await self._repository.save(user_id=user_id, run=approved)
+        live = self._live.get(run_id)
+        if live is not None:
+            live.data = approved
+        return approved
 
     async def list_conversations(
         self, *, user_id: UUID, limit: int = 30
@@ -379,6 +434,7 @@ class RecommendationRunService:
             "history": live.history,
             "previous_jobs": live.previous_jobs,
             "previous_result": live.previous_result,
+            "approved_letters": live.approved_letters or [],
         }
         self._set(live, status=RecommendationRunStatus.RUNNING)
         try:
@@ -534,6 +590,11 @@ class AuthorizedRecommendationService:
 
     async def get(self, run_id: UUID) -> RecommendationRunData:
         return await self._runs.get(user_id=self._user_id, run_id=run_id)
+
+    async def approve_cover_letter(self, run_id: UUID) -> RecommendationRunData:
+        return await self._runs.approve_cover_letter(
+            user_id=self._user_id, run_id=run_id
+        )
 
     async def list_conversations(self, limit: int = 30) -> list[ConversationSummary]:
         return await self._runs.list_conversations(user_id=self._user_id, limit=limit)

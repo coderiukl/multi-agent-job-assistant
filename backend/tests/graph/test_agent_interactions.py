@@ -15,6 +15,10 @@ UC5  The user disputes a result (critique): the agent that produced it checks
      the claim against the evidence and accepts, partially accepts or
      rejects it, with the reason, instead of simply agreeing.
 UC6  Reviewer -> agent feedback loops: see ``test_recommendation_workflow``.
+UC6b Reviewer <-> CV Agent: during its review the Reviewer's LLM checks a
+     doubtful gap with the CV Agent before it decides; weak results it
+     cannot fix end with a question to the user (``test_recommendation_
+     workflow`` rw_10b/rw_10c).
 UC7  The Orchestrator's LLM decides at choice points (honour or decline a
      request, retry a failed agent); invalid choices fall back to the rules.
 
@@ -530,6 +534,58 @@ async def test_uc5h_a_place_name_is_not_mistaken_for_a_critique():
 
     assert UserGoal.CRITIQUE not in state["analysis"].goals
     assert find(state, kind=K.CRITIQUE) == []
+
+
+# --------------------------------------------------------------------------
+# UC6b: Reviewer <-> CV Agent during the review
+# --------------------------------------------------------------------------
+async def test_uc6b_the_reviewer_checks_a_gap_with_the_cv_agent_before_deciding():
+    jobs = [rich_job(i) for i in range(3)]
+    workflow = Workflow(
+        store=JobStore(jobs),
+        reviewer_llm=ToolLLM(
+            [
+                ai_tool_calls(
+                    tool_call(
+                        "AskCVAgent",
+                        question="CV có kinh nghiệm Terraform không?",
+                        terms=["Terraform"],
+                    )
+                ),
+                ai_tool_calls(
+                    tool_call(
+                        "ApproveRecommendation",
+                        call_id="call-2",
+                        reason="CV không có Terraform: điểm thấp ở J3 là đúng.",
+                    )
+                ),
+            ]
+        ),
+    )
+    scored(workflow, jobs, (78, 74, 62), missing={2: ["Terraform"]})
+
+    state = await workflow.run()
+
+    assert contains_in_order(
+        flow(state),
+        [
+            ("orchestrator_agent", "reviewer_agent", "task"),
+            ("reviewer_agent", "cv_agent", "query"),
+            ("cv_agent", "reviewer_agent", "answer"),
+            ("reviewer_agent", "orchestrator_agent", "result"),
+        ],
+    )
+    query = one(state, sender=A.REVIEWER, receiver=A.CV, kind=K.QUERY)
+    answer = one(state, sender=A.CV, receiver=A.REVIEWER, kind=K.ANSWER)
+    assert query.data["terms"] == ["Terraform"] and answer.reply_to == query.seq
+    report = find(state, sender=A.REVIEWER, kind=K.RESULT)[-1]
+    assert [step["action"] for step in report.data["decisions"]] == [
+        "AskCVAgent",
+        "ApproveRecommendation",
+    ]
+    assert report.data["checks"][0].startswith("Hỏi CV Agent về Terraform")
+    assert state["reviews"][-1].approved
+    assert state["final_recommendation"].follow_up_question is None
 
 
 # --------------------------------------------------------------------------

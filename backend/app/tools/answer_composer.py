@@ -89,6 +89,11 @@ MISSING_INPUT_QUESTIONS: dict[MissingInput, str] = {
         "mình chưa có kết quả nào trong cuộc trò chuyện này để xem lại; bạn "
         "hãy gửi yêu cầu trước (ví dụ: gửi CV để tìm việc phù hợp)"
     ),
+    MissingInput.LETTER_REWRITE: (
+        "bạn đã duyệt thư ứng tuyển cho việc này ở tin nhắn trước, nên mình "
+        'giữ nguyên bản đó. Nếu muốn bản mới thay thế, hãy nhắn "viết lại thư" '
+        "kèm điều bạn muốn đổi"
+    ),
 }
 
 CRITIQUE_VERDICT_LABELS: dict[CritiqueVerdict, str] = {
@@ -180,8 +185,12 @@ class AnswerComposer:
         critique_responses: Sequence[CritiqueResponse] = (),
         exchanges: Sequence[str] = (),
         agent_errors: dict[str, str] | None = None,
+        limitations: Sequence[str] = (),
+        follow_up_question: str | None = None,
     ) -> FinalRecommendation:
         goals = list(analysis.goals) if analysis else [UserGoal.GENERAL]
+        limitations = list(limitations)
+        follow_up_question = (follow_up_question or "").strip() or None
         missing = list(analysis.missing_inputs) if analysis else []
         errors = dict(agent_errors or {})
         jobs = self._rank(parsed_jobs, outcomes)
@@ -234,7 +243,9 @@ class AnswerComposer:
             request=request,
             goals=goals,
             headline=rule_headline(context),
-            answer=rule_answer(context),
+            answer=with_follow_up(
+                rule_answer(context), limitations, follow_up_question
+            ),
             missing_inputs=missing,
             candidate=candidate,
             cv_completeness=completeness,
@@ -250,6 +261,8 @@ class AnswerComposer:
             market_demand=list(market_demand),
             market_outlook=list(market_outlook),
             critique_responses=list(critique_responses),
+            limitations=limitations,
+            follow_up_question=follow_up_question,
             job_postings=postings,
             review=summarize_reviews(reviews),
             stats=stats,
@@ -264,7 +277,14 @@ class AnswerComposer:
         )
         if draft is None:
             return base
-        return merge_draft(base, draft)
+        merged = merge_draft(base, draft)
+        # The limits and the question are added by rule, so no LLM wording
+        # can drop them.
+        return merged.model_copy(
+            update={
+                "answer": with_follow_up(merged.answer, limitations, follow_up_question)
+            }
+        )
 
     # ------------------------------------------------------------------
     def _rank(
@@ -391,7 +411,12 @@ class AnswerComposer:
                 "results": json.dumps(
                     llm_facts(base, exchanges=exchanges), ensure_ascii=False, default=str
                 ),
-                "draft_answer": base.answer,
+                # Without the limits and the question: they are added after
+                # the LLM's answer.
+                "draft_answer": base.answer.removesuffix(
+                    follow_up_tail(base.limitations, base.follow_up_question)
+                ).rstrip()
+                or base.answer,
             }
         )
         for attempt in range(2):
@@ -580,6 +605,10 @@ def llm_facts(
     ]
     if notes:
         facts["reviewer_notes"] = notes
+    if base.limitations:
+        facts["limitations"] = base.limitations
+    if base.follow_up_question:
+        facts["follow_up_question"] = base.follow_up_question
     return facts
 
 
@@ -618,6 +647,27 @@ def merge_draft(
             "generated_by": "llm",
         }
     )
+
+
+def with_follow_up(
+    answer: str, limitations: Sequence[str], question: str | None
+) -> str:
+    """The answer, then the limits the run stopped at and the one question
+    that lets the user improve weak results (plain chat text, no buttons)."""
+    end = follow_up_tail(limitations, question)
+    if not end:
+        return answer
+    # Strip what an earlier pass appended before adding it again.
+    body = answer.removesuffix(end).rstrip()
+    room = 4_000 - len(end) - 2
+    return (f"{body[:room].rstrip()}\n\n{end}" if body else end)[:4_000]
+
+
+def follow_up_tail(limitations: Sequence[str], question: str | None) -> str:
+    tail = [f"**Lưu ý:** {note}" for note in limitations]
+    if question:
+        tail.append(f"**Để kết quả tốt hơn:** {question}")
+    return "\n\n".join(tail)
 
 
 def summarize_reviews(reviews: Sequence[ReviewDecision]) -> ReviewSummary:
@@ -843,7 +893,9 @@ def outlook_text(outlooks: Sequence[MarketOutlook]) -> str:
 def _cover_letter_text(ctx: AnswerContext) -> str:
     letter = ctx.cover_letter
     if letter is None:
-        if UserGoal.COVER_LETTER in ctx.goals and ctx.ran:
+        # Only when the writer worked: a letter skipped for a missing input
+        # (or an approved letter kept) is asked about instead.
+        if PipelineAgent.COVER_LETTER_WRITER in ctx.plan:
             return "Lần này mình chưa viết được thư ứng tuyển, bạn thử lại sau nhé."
         return ""
     text = f"Mình đã viết thư ứng tuyển ({letter.word_count} từ) ở bên dưới."
@@ -898,12 +950,17 @@ def rule_answer(ctx: AnswerContext) -> str:
             sections.append(_career_text(ctx))
         elif goal == UserGoal.COVER_LETTER:
             sections.append(_cover_letter_text(ctx))
-    question = missing_question(ctx.missing)
+    question = missing_question(
+        [item for item in ctx.missing if item != MissingInput.LETTER_REWRITE]
+    )
     if question:
         sections.append(
             ("Để làm tiếp phần còn lại, " if any(sections) else "")
             + (question[0].lower() + question[1:] if any(sections) else question)
         )
+    if MissingInput.LETTER_REWRITE in ctx.missing:
+        # Not a missing input to ask "to go on": the letter is kept on purpose.
+        sections.append(missing_question([MissingInput.LETTER_REWRITE]))
     answer = "\n\n".join(dict.fromkeys(section for section in sections if section))
     if not answer:
         answer = (
@@ -913,6 +970,8 @@ def rule_answer(ctx: AnswerContext) -> str:
 
 
 def rule_headline(ctx: AnswerContext) -> str:
+    if not ctx.ran and ctx.missing == [MissingInput.LETTER_REWRITE]:
+        return "Bạn đã duyệt thư ứng tuyển cho việc này rồi."
     if not ctx.ran and ctx.missing:
         return "Mình cần thêm thông tin để trả lời."
     goal = ctx.goals[0] if ctx.goals else UserGoal.GENERAL

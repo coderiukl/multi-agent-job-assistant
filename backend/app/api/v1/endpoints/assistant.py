@@ -60,6 +60,26 @@ async def get_run(
     return ApiResponse(message="Run retrieved.", data=run)
 
 
+@router.post(
+    "/runs/{run_id}/cover-letter/approve",
+    response_model=ApiResponse[RecommendationRunData],
+    summary="Approve the cover letter written in one answer",
+    responses={
+        404: {"model": ErrorResponse, "description": "Run not found."},
+        409: {
+            "model": ErrorResponse,
+            "description": "The answer is not finished or has no cover letter.",
+        },
+    },
+)
+async def approve_cover_letter(
+    run_id: UUID,
+    service: AuthorizedRecommendationServiceDependency,
+) -> ApiResponse[RecommendationRunData]:
+    run = await service.approve_cover_letter(run_id)
+    return ApiResponse(message="Cover letter approved.", data=run)
+
+
 @router.get(
     "/threads",
     response_model=ApiResponse[list[ConversationSummary]],

@@ -54,6 +54,11 @@ Rules:
 - headline: one sentence with the main conclusion.
 - Scores are rubric fit scores, not hiring probabilities. Be honest about
   weak results.
+- When RESULTS has limitations (the work stopped at a limit) or
+  follow_up_question (the results are weak and the user can improve them),
+  they are added after your answer word for word: do not repeat them and do
+  not ask any other question. Do not present the results as complete or
+  strong when they are not.
 """.strip()
 
 FINAL_RECOMMENDATION_PROMPT = ChatPromptTemplate.from_messages(

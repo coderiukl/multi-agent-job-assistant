@@ -42,6 +42,11 @@ Rules:
   career_plan or cover_letter. critique restates the objection with every
   concrete claim. claimed_skills are the skills or tools the user names in
   the objection (that they have, or want to focus on, or want in the letter).
+- rewrite_approved_letter: APPROVED_LETTERS are letters the user has
+  approved (the version they settled on). True only when the message
+  explicitly asks for a new or changed version of one of them ("viết lại
+  thư", "bản mới", "sửa thư", a critique of the letter); false when the user
+  simply asks for a letter for that job again.
 - summary: one Vietnamese sentence restating the request.
 """.strip()
 
@@ -66,6 +71,10 @@ CV attached: {has_cv}
 <PREVIOUS_JOBS>
 {previous_jobs}
 </PREVIOUS_JOBS>
+
+<APPROVED_LETTERS>
+{approved_letters}
+</APPROVED_LETTERS>
 
 <MESSAGE>
 {message}

@@ -50,10 +50,15 @@ class ActionRejected(Exception):
 class ToolSpec:
     """One action an agent can take. The class name of ``schema`` is the
     tool name the LLM sees; its docstring and field descriptions are the
-    tool description. A tool without ``run`` ends the agent's turn."""
+    tool description. A tool without ``run`` ends the agent's turn.
+
+    ``check`` (tools that end the turn only) raises ``ActionRejected`` when
+    the arguments cannot end it (a target that is not allowed): the LLM
+    sees why and chooses again."""
 
     schema: type[BaseModel]
     run: Callable[[Any], Awaitable[str]] | None = None
+    check: Callable[[Any], None] | None = None
 
     @property
     def name(self) -> str:
@@ -161,7 +166,26 @@ async def run_tool_loop(
         spec = by_name[name]
         arguments = args.model_dump(mode="json")
         if spec.terminal:
-            steps.append(LoopStep(name, arguments, source))
+            rejection = _check(spec, args)
+            if rejection is None:
+                steps.append(LoopStep(name, arguments, source))
+                return LoopOutcome(
+                    action=name, args=args, steps=steps, llm_calls=llm_calls
+                )
+            if call_id is None:
+                raise RuntimeError(f"{agent_name} policy chose a rejected {name}.")
+            observation = f"Rejected: {rejection}"
+            steps.append(LoopStep(name, arguments, source, observation))
+            messages.append(ToolMessage(content=observation, tool_call_id=call_id))
+            if index < max_steps - 1:
+                continue
+            # No step left to choose again: the rules end the turn.
+            name, args = policy(available, steps)
+            if name not in by_name or _check(by_name[name], args) is not None:
+                raise RuntimeError(f"{agent_name} policy chose unavailable {name}.")
+            steps.append(
+                LoopStep(name, args.model_dump(mode="json"), DecisionSource.FALLBACK)
+            )
             return LoopOutcome(action=name, args=args, steps=steps, llm_calls=llm_calls)
 
         assert spec.run is not None
@@ -178,6 +202,17 @@ async def run_tool_loop(
             messages.append(HumanMessage(content=f"[{name}] {observation}"))
 
     raise RuntimeError(f"{agent_name} ended without a terminal action.")
+
+
+def _check(spec: ToolSpec, args: BaseModel) -> str | None:
+    """Why a terminal action cannot end the turn, or None when it can."""
+    if spec.check is None:
+        return None
+    try:
+        spec.check(args)
+    except ActionRejected as exc:
+        return str(exc)
+    return None
 
 
 async def _ask_llm(

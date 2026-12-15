@@ -150,6 +150,9 @@ class MissingInput(StrEnum):
     SEARCH_TOPIC = "search_topic"
     # A critique when the conversation has no earlier answer to dispute.
     PREVIOUS_RESULT = "previous_result"
+    # A new letter for a job whose letter the user already approved, without
+    # saying that a new version is wanted.
+    LETTER_REWRITE = "letter_rewrite"
 
 
 class CritiqueAspect(StrEnum):
@@ -253,6 +256,14 @@ class RequestAnalysisDraft(RecommendationSchema):
         description=(
             "critique goal only: skills or tools the user says they have but "
             "the earlier result counted as missing."
+        ),
+    )
+    rewrite_approved_letter: bool = Field(
+        default=False,
+        description=(
+            "True only when the user explicitly asks for a new or changed "
+            "version of a letter listed in APPROVED_LETTERS ('viết lại', "
+            "'bản mới', 'sửa thư')."
         ),
     )
 
@@ -600,6 +611,13 @@ class ReviewDecision(RecommendationSchema):
     issues: list[ReviewIssue] = Field(default_factory=list)
     job_ids: list[str] = Field(default_factory=list)
     search_query: str | None = None
+    # The results are weak and only the user can improve them: shown as they
+    # are, with this question to the user.
+    user_question: str | None = Field(default=None, max_length=600)
+    # What the Reviewer looked at before deciding (its tool calls and what
+    # they showed) and who chose each step.
+    checks: list[str] = Field(default_factory=list)
+    trace: list[dict[str, str]] = Field(default_factory=list)
     source: DecisionSource
 
 
@@ -754,6 +772,11 @@ class FinalRecommendation(RecommendationSchema):
     market_outlook: list[MarketOutlook] = Field(default_factory=list)
     # How the agents answered the user's objection to the previous answer.
     critique_responses: list[CritiqueResponse] = Field(default_factory=list)
+    # The results are weak or the work stopped at a limit, or a new letter
+    # replaces one the user approved: why, and the one question that lets
+    # the user steer the next message.
+    limitations: list[str] = Field(default_factory=list)
+    follow_up_question: str | None = None
     # The jobs shown (J1, J2... in order), kept so a later message can refer
     # to them ("viết thư cho việc thứ hai").
     job_postings: list[JobPosting] = Field(default_factory=list)
@@ -770,6 +793,15 @@ class FinalRecommendation(RecommendationSchema):
     )
     generated_by: Literal["llm", "rules"]
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class ApprovedLetter(RecommendationSchema):
+    """A cover letter the user approved earlier in the conversation."""
+
+    run_id: UUID
+    job: JobPosting
+    subject: str
+    approved_at: datetime
 
 
 # --------------------------------------------------------------------------
@@ -825,6 +857,8 @@ class RecommendationRunData(RecommendationSchema):
     steps: list[AgentStep] = Field(default_factory=list)
     messages: list[PipelineMessage] = Field(default_factory=list)
     result: FinalRecommendation | None = None
+    # When the user approved the cover letter in this answer (None: not yet).
+    cover_letter_approved_at: datetime | None = None
     error_code: str | None = None
     error_message: str | None = None
     created_at: datetime = Field(default_factory=utc_now)

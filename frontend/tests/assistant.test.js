@@ -442,7 +442,25 @@ test("listings, CV review, career plan with market demand and cover letter have 
   assert.match(html, /12 tin/);
   assert.ok(html.indexOf("Kubernetes</span>") < html.indexOf("AWS</span>"));
   assert.match(html, /data-copy-letter="r2"/);
+  assert.match(html, /data-approve-letter="r2"/);
+  assert.doesNotMatch(html, /Đã duyệt/);
   assert.match(html, /Kính gửi &lt;HR&gt;/);
+});
+
+test("an approved cover letter shows the badge instead of the approve button", () => {
+  const run = {
+    ...completedRun({
+      goals: ["cover_letter"],
+      cover_letter: { subject: "Ứng tuyển", full_text: "Kính gửi", grounding_warnings: [] },
+    }),
+    cover_letter_approved_at: "2026-12-15T10:00:00Z",
+  };
+  const html = renderAssistantMessage(run);
+
+  assert.match(html, /Đã duyệt/);
+  assert.doesNotMatch(html, /data-approve-letter/);
+  assert.match(html, /data-copy-letter="r2"/);
+  assert.notEqual(renderKey(run), renderKey({ ...run, cover_letter_approved_at: null }));
 });
 
 const outlook = {
