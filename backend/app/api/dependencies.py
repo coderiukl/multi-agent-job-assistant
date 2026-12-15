@@ -11,19 +11,14 @@ from qdrant_client import AsyncQdrantClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.agents import (
-    CareerAdviceAgent,
-    CoverLetterAgent,
-    CVAnalysisAgent,
-    CVParserAgent,
-    JobMatchingAgent,
+    CareerAdvisorAgent,
+    CoverLetterWriterAgent,
+    CVAgent,
     JobSearchAgent,
+    MatchingAgent,
+    OrchestratorAgent,
+    ReviewerAgent,
 )
-from app.agents.candidate_profiler_agent import CandidateProfilerAgent
-from app.agents.final_recommendation_agent import FinalRecommendationAgent
-from app.agents.job_matching_agent import JobMatchReviewer
-from app.agents.orchestrator_agent import OrchestratorAgent
-from app.agents.reviewer_agent import ReviewerAgent
-from app.agents.supervisor_agent import SupervisorAgent
 from app.core.config import get_settings
 from app.database import (
     JobSessionFactory,
@@ -31,18 +26,16 @@ from app.database import (
     create_job_session_factory,
 )
 from app.embeddings import EmbeddingFactory
-from app.graphs.conversation import ConversationNodes, build_conversation_graph
 from app.graphs.recommendation import RecommendationNodes, build_recommendation_graph
 from app.llm import LLMFactory
-from app.memory import ConversationMemory
 from app.repositories.cv import CVRepository, LocalJsonCVRepository
 from app.repositories.postgres_job_search import PostgresJobSearchRepository
+from app.repositories.postgres_market_stats import PostgresMarketStats
 from app.repositories.recommendation_run import (
     LocalJsonRecommendationRunRepository,
     RecommendationRunRepository,
 )
 from app.services.career_advice import CareerAdviceService
-from app.services.conversation import ConversationIntentAnalyzer, ConversationService
 from app.services.cover_letter import CoverLetterService
 from app.services.cv_analysis import CVAnalysisService
 from app.services.cv_ingestion import CVIngestionService
@@ -58,6 +51,14 @@ from app.services.pdf import (
 )
 from app.services.recommendation import RecommendationRunService, StoredCVReparser
 from app.services.storage import LocalStorageService, StorageService
+from app.tools.answer_composer import AnswerComposer
+from app.tools.candidate_profiler import CandidateProfiler
+from app.tools.career_plan_writer import CareerPlanWriter
+from app.tools.cover_letter_drafter import CoverLetterDrafter
+from app.tools.cv_extractor import CVExtractor
+from app.tools.cv_quality import CVQualityAssessor
+from app.tools.market_insights import MarketInsights
+from app.tools.match_scorer import JobMatchScorer
 from app.vectorstores import QdrantJobVectorIndex, create_qdrant_client
 
 logger = logging.getLogger(__name__)
@@ -99,13 +100,13 @@ def get_chat_model() -> BaseChatModel:
 
 
 @lru_cache
-def get_cv_analysis_agent() -> CVAnalysisAgent:
-    return CVAnalysisAgent(llm=get_chat_model(), settings=get_settings())
+def get_cv_quality_assessor() -> CVQualityAssessor:
+    return CVQualityAssessor(llm=get_chat_model(), settings=get_settings())
 
 
 @lru_cache
 def get_cv_analysis_service() -> CVAnalysisService:
-    return CVAnalysisService(agent=get_cv_analysis_agent())
+    return CVAnalysisService(agent=get_cv_quality_assessor())
 
 
 CVAnalysisServiceDependency = Annotated[
@@ -115,8 +116,8 @@ CVAnalysisServiceDependency = Annotated[
 
 
 @lru_cache
-def get_career_advice_agent() -> CareerAdviceAgent:
-    return CareerAdviceAgent(
+def get_career_plan_writer() -> CareerPlanWriter:
+    return CareerPlanWriter(
         llm=get_chat_model(),
         settings=get_settings(),
     )
@@ -125,7 +126,7 @@ def get_career_advice_agent() -> CareerAdviceAgent:
 @lru_cache
 def get_career_advice_service() -> CareerAdviceService:
     return CareerAdviceService(
-        agent=get_career_advice_agent(),
+        agent=get_career_plan_writer(),
     )
 
 
@@ -136,8 +137,8 @@ CareerAdviceServiceDependency = Annotated[
 
 
 @lru_cache
-def get_cover_letter_agent() -> CoverLetterAgent:
-    return CoverLetterAgent(
+def get_cover_letter_drafter() -> CoverLetterDrafter:
+    return CoverLetterDrafter(
         llm=get_chat_model(),
         settings=get_settings(),
     )
@@ -146,12 +147,12 @@ def get_cover_letter_agent() -> CoverLetterAgent:
 @lru_cache
 def get_cover_letter_service() -> CoverLetterService:
     return CoverLetterService(
-        agent=get_cover_letter_agent(),
+        agent=get_cover_letter_drafter(),
     )
 
 
-def get_cv_parser_agent(llm: BaseChatModel = Depends(get_chat_model)) -> CVParserAgent:
-    return CVParserAgent(llm=llm, settings=get_settings())
+def get_cv_extractor(llm: BaseChatModel = Depends(get_chat_model)) -> CVExtractor:
+    return CVExtractor(llm=llm, settings=get_settings())
 
 
 def get_cv_ingestion_service(
@@ -172,7 +173,7 @@ def get_cv_ingestion_service(
 
 def get_cv_processing_service(
     ingestion_service: CVIngestionService = Depends(get_cv_ingestion_service),
-    parser_agent: CVParserAgent = Depends(get_cv_parser_agent),
+    parser_agent: CVExtractor = Depends(get_cv_extractor),
     storage_service: StorageService = Depends(get_storage_service),
     cv_repository: CVRepository = Depends(get_cv_repository),
 ) -> CVProcessingService:
@@ -212,6 +213,11 @@ def get_job_session_factory() -> JobSessionFactory:
 @lru_cache
 def get_job_search_repository() -> PostgresJobSearchRepository:
     return PostgresJobSearchRepository(get_job_session_factory())
+
+
+@lru_cache
+def get_market_insights() -> MarketInsights:
+    return MarketInsights(PostgresMarketStats(get_job_session_factory()))
 
 
 @lru_cache
@@ -305,13 +311,6 @@ async def close_job_search_resources() -> None:
     get_recommendation_graph.cache_clear()
     get_recommendation_run_repository.cache_clear()
 
-    get_conversation_graph.cache_clear()
-
-    if get_conversation_memory.cache_info().currsize:
-        await get_conversation_memory().close()
-
-    get_conversation_memory.cache_clear()
-
     if get_job_qdrant_client.cache_info().currsize:
         await get_job_qdrant_client().close()
 
@@ -319,34 +318,34 @@ async def close_job_search_resources() -> None:
         await get_job_database_engine().dispose()
 
     get_cv_analysis_service.cache_clear()
-    get_cv_analysis_agent.cache_clear()
+    get_cv_quality_assessor.cache_clear()
 
     get_career_advice_service.cache_clear()
-    get_career_advice_agent.cache_clear()
+    get_career_plan_writer.cache_clear()
 
     get_cover_letter_service.cache_clear()
-    get_cover_letter_agent.cache_clear()
+    get_cover_letter_drafter.cache_clear()
 
     get_job_search_agent.cache_clear()
-    get_supervisor_agent.cache_clear()
     get_job_search_service.cache_clear()
     get_job_search_query_analyzer.cache_clear()
 
     get_job_matching_service.cache_clear()
-    get_job_matching_agent.cache_clear()
+    get_match_scorer.cache_clear()
 
     get_job_vector_index.cache_clear()
     get_job_qdrant_client.cache_clear()
     get_job_embeddings.cache_clear()
     get_job_search_repository.cache_clear()
+    get_market_insights.cache_clear()
 
     get_job_session_factory.cache_clear()
     get_job_database_engine.cache_clear()
 
 
 @lru_cache
-def get_job_matching_agent() -> JobMatchingAgent:
-    return JobMatchingAgent(
+def get_match_scorer() -> JobMatchScorer:
+    return JobMatchScorer(
         llm=get_chat_model(),
         settings=get_settings(),
     )
@@ -356,7 +355,7 @@ def get_job_matching_agent() -> JobMatchingAgent:
 def get_job_matching_service() -> JobMatchingService:
     settings = get_settings()
     return JobMatchingService(
-        agent=get_job_matching_agent(),
+        agent=get_match_scorer(),
         model_version=settings.llm_model,
         cache_size=settings.job_matching_cache_size,
     )
@@ -365,72 +364,6 @@ def get_job_matching_service() -> JobMatchingService:
 JobMatchingServiceDependency = Annotated[
     JobMatchingService,
     Depends(get_job_matching_service),
-]
-
-
-@lru_cache
-def get_conversation_memory() -> ConversationMemory:
-    return ConversationMemory(get_settings())
-
-
-async def start_conversation_memory_resources() -> None:
-    await get_conversation_memory().start()
-
-
-@lru_cache
-def get_supervisor_agent() -> SupervisorAgent:
-    settings = get_settings()
-    return SupervisorAgent(
-        llm=get_chat_model(),
-        mode=settings.multi_agent_supervisor_mode,
-        max_handoffs=settings.multi_agent_max_handoffs,
-        max_feedback_rounds=settings.multi_agent_max_feedback_rounds,
-    )
-
-
-@lru_cache
-def get_conversation_graph() -> CompiledStateGraph:
-    settings = get_settings()
-    analyzer = ConversationIntentAnalyzer(llm=get_chat_model(), settings=get_settings())
-    nodes = ConversationNodes(
-        analyzer=analyzer,
-        cv_repository=get_cv_repository(),
-        cv_analysis_service=get_cv_analysis_service(),
-        career_advice_service=get_career_advice_service(),
-        cover_letter_service=get_cover_letter_service(),
-        job_search_service=get_job_search_service(),
-        job_matching_service=get_job_matching_service(),
-        workflow_matching_timeout_seconds=(
-            get_settings().job_matching_workflow_timeout_seconds
-        ),
-        job_search_agent=get_job_search_agent(),
-        supervisor=get_supervisor_agent(),
-        match_reviewer=JobMatchReviewer(
-            llm=get_chat_model(),
-            timeout_seconds=settings.job_matching_request_timeout_seconds,
-        ),
-        feedback_enabled=settings.multi_agent_feedback_enabled,
-        low_fit_threshold=settings.multi_agent_low_fit_threshold,
-        max_feedback_rounds=settings.multi_agent_max_feedback_rounds,
-        cover_letter_revision_enabled=settings.multi_agent_cover_letter_revision,
-    )
-
-    return build_conversation_graph(
-        nodes, checkpointer=get_conversation_memory().checkpointer
-    )
-
-
-ConversationGraphDependency = Annotated[
-    CompiledStateGraph, Depends(get_conversation_graph)
-]
-
-
-def get_conversation_service(graph: ConversationGraphDependency) -> ConversationService:
-    return ConversationService(graph=graph)
-
-
-ConversationServiceDependency = Annotated[
-    ConversationService, Depends(get_conversation_service)
 ]
 
 
@@ -452,7 +385,7 @@ def get_stored_cv_reparser() -> StoredCVReparser:
             ocr_extractor=get_pdf_ocr_extractor(),
             text_merger=get_pdf_text_merger(),
         ),
-        parser_agent=get_cv_parser_agent(llm=get_chat_model()),
+        parser_agent=get_cv_extractor(llm=get_chat_model()),
         storage_service=storage,
         cv_repository=get_cv_repository(),
     )
@@ -463,41 +396,72 @@ def get_stored_cv_reparser() -> StoredCVReparser:
 def get_recommendation_graph() -> CompiledStateGraph:
     settings = get_settings()
     llm = get_chat_model()
-    nodes = RecommendationNodes(
+    timeout = settings.llm_timeout_seconds
+    cv_agent = CVAgent(
         cv_repository=get_cv_repository(),
-        cv_reparser=get_stored_cv_reparser(),
-        profiler=CandidateProfilerAgent(
+        profiler=CandidateProfiler(
             llm=llm,
             structured_output_method=settings.llm_structured_output_method,
-            timeout_seconds=settings.llm_timeout_seconds,
+            timeout_seconds=timeout,
         ),
+        llm=llm,
+        analyzer=get_cv_analysis_service(),
+        reparser=get_stored_cv_reparser(),
+        timeout_seconds=timeout,
+        max_query_steps=settings.agent_max_steps,
+    )
+    nodes = RecommendationNodes(
+        cv_agent=cv_agent,
         job_search_service=get_job_search_service(),
         job_search_agent=get_job_search_agent(),
-        matching_service=get_job_matching_service(),
+        matching_agent=MatchingAgent(
+            scorer=get_job_matching_service(),
+            llm=llm,
+            low_fit_threshold=settings.matching_low_fit_threshold,
+            max_verifications=settings.agent_max_cv_questions,
+            max_steps=settings.agent_max_steps,
+            scoring_timeout_seconds=settings.job_matching_workflow_timeout_seconds,
+            decision_timeout_seconds=timeout,
+        ),
+        career_advisor=CareerAdvisorAgent(
+            planner=get_career_advice_service(),
+            llm=llm,
+            market=get_market_insights(),
+            # Demand, three market tools and the plan.
+            max_steps=settings.agent_max_steps + 2,
+            timeout_seconds=timeout,
+        ),
+        cover_letter_writer=CoverLetterWriterAgent(
+            drafter=get_cover_letter_service(),
+            llm=llm,
+            max_questions=settings.agent_max_cv_questions,
+            max_steps=settings.agent_max_steps,
+            timeout_seconds=timeout,
+        ),
         reviewer=ReviewerAgent(
             llm=llm,
             mode=settings.recommendation_reviewer_mode,
-            timeout_seconds=settings.llm_timeout_seconds,
+            timeout_seconds=timeout,
         ),
-        final_agent=FinalRecommendationAgent(
+        composer=AnswerComposer(
             llm=llm,
             structured_output_method=settings.llm_structured_output_method,
-            timeout_seconds=max(settings.llm_timeout_seconds, 90.0),
+            timeout_seconds=max(timeout, 90.0),
             max_jobs=settings.recommendation_max_matches,
         ),
         orchestrator=OrchestratorAgent(
             llm=llm,
             structured_output_method=settings.llm_structured_output_method,
-            timeout_seconds=settings.llm_timeout_seconds,
+            timeout_seconds=timeout,
+            max_steps=settings.orchestrator_max_steps,
+            mode=settings.orchestrator_mode,
+            max_peer_requests=settings.agent_max_peer_requests,
+            max_retries=settings.agent_max_retries,
         ),
-        cv_analyzer=get_cv_analysis_service(),
-        career_advisor=get_career_advice_service(),
-        cover_letter_writer=get_cover_letter_service(),
         max_matches=settings.recommendation_max_matches,
         min_usable_jds=settings.recommendation_min_usable_jds,
         max_revisions=settings.recommendation_max_revisions,
         search_page_size=settings.recommendation_search_page_size,
-        matching_timeout_seconds=settings.job_matching_workflow_timeout_seconds,
     )
     return build_recommendation_graph(nodes)
 

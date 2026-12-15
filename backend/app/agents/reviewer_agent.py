@@ -1,9 +1,11 @@
 """Reviewer Agent: the quality gate of the assistant workflow.
 
+Goal: no result reaches the user while a fixable quality problem remains.
+
 Automatic checks (tools) look at the outputs of the agents the
 Orchestrator planned for this request, and only at those:
 
-* CV Parser    - is a section the matching needs missing from the CV?
+* CV Agent     - is a section the matching needs missing from the CV?
 * Job Search   - are enough of the found job descriptions usable?
 * Matching     - did a match fail, is its confidence very low, or does its
                  score contradict its own requirement evidence?
@@ -12,10 +14,13 @@ Orchestrator planned for this request, and only at those:
 
 An LLM with two tools (``ApproveRecommendation`` / ``RequestRevision``)
 reads those findings plus a summary of the results and decides: send the
-work back to one agent with feedback, or let the Final Recommendation Agent
-answer. Each target may be sent back at most ``max_revisions`` times, so the
-loop always ends. Without an LLM, or when it fails or picks a target that is
-not allowed, the checks decide (upstream problems first).
+work back to one agent with feedback (a ``feedback`` message), or approve
+so the Orchestrator can answer. Its loop spans the graph: the agent redoes
+its work, the steps after it run again, and the Reviewer observes the new
+results and decides again. Each target may be sent back at most
+``max_revisions`` times, so the loop always ends. Without an LLM, or when it
+fails or picks a target that is not allowed, the checks decide (upstream
+problems first).
 """
 
 import asyncio
@@ -52,7 +57,7 @@ ReviewerMode = Literal["llm_always", "llm_on_issue", "rules"]
 
 # Upstream problems first: fixing them changes everything downstream.
 TARGET_PRIORITY: tuple[ReviewTarget, ...] = (
-    ReviewTarget.CV_PARSER,
+    ReviewTarget.CV,
     ReviewTarget.JOB_SEARCH,
     ReviewTarget.MATCHING,
     ReviewTarget.COVER_LETTER_WRITER,
@@ -60,10 +65,8 @@ TARGET_PRIORITY: tuple[ReviewTarget, ...] = (
 
 # The job recommendation pipeline (when a view does not say otherwise).
 RECOMMENDATION_PLAN: tuple[PipelineAgent, ...] = (
-    PipelineAgent.CV_PARSER,
-    PipelineAgent.CANDIDATE_PROFILER,
+    PipelineAgent.CV,
     PipelineAgent.JOB_SEARCH,
-    PipelineAgent.JD_PARSER,
     PipelineAgent.MATCHING,
     PipelineAgent.REVIEWER,
 )
@@ -99,7 +102,7 @@ class RequestRevision(BaseModel):
 
     target: ReviewTarget = Field(
         description=(
-            "cv_parser_agent, job_search_agent, matching_agent or cover_letter_agent."
+            "cv_agent, job_search_agent, matching_agent or cover_letter_agent."
         )
     )
     reason: str = Field(
@@ -171,7 +174,7 @@ def find_issues(view: ReviewerView) -> list[ReviewIssue]:
     issues: list[ReviewIssue] = []
 
     if (
-        view.planned(PipelineAgent.CV_PARSER)
+        view.planned(PipelineAgent.CV)
         and view.completeness is not None
         and view.completeness.missing_sections
     ):
@@ -180,7 +183,7 @@ def find_issues(view: ReviewerView) -> list[ReviewIssue]:
         )
         issues.append(
             ReviewIssue(
-                target=ReviewTarget.CV_PARSER,
+                target=ReviewTarget.CV,
                 code="cv_missing_sections",
                 message=f"CV thiếu thông tin: {sections}.",
             )
@@ -356,7 +359,7 @@ class ReviewerAgent:
             # nothing can be re-matched before a match exists, and a sound
             # cover letter is not rewritten.
             if (
-                target in (ReviewTarget.CV_PARSER, ReviewTarget.COVER_LETTER_WRITER)
+                target in (ReviewTarget.CV, ReviewTarget.COVER_LETTER_WRITER)
                 and target not in with_issue
             ):
                 continue

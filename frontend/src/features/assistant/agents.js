@@ -7,55 +7,37 @@ export const AGENTS = [
   {
     id: "orchestrator_agent",
     name: "Orchestrator",
-    role: "Phân tích yêu cầu, lập kế hoạch và điều phối các agent",
+    role: "Hiểu yêu cầu, lập kế hoạch, điều phối và tổng hợp câu trả lời",
     icon: "route",
   },
   {
-    id: "cv_parser_agent",
-    name: "CV Parser",
-    role: "Trích xuất thông tin CV và kiểm tra độ đầy đủ",
+    id: "cv_agent",
+    name: "CV Agent",
+    role: "Nắm hồ sơ CV, trả lời câu hỏi của agent khác bằng bằng chứng trong CV",
     icon: "scan",
-  },
-  {
-    id: "candidate_profiler_agent",
-    name: "Candidate Profiler",
-    role: "Xác định vị trí phù hợp, cấp độ và kỹ năng cốt lõi",
-    icon: "compass",
   },
   {
     id: "job_search_agent",
     name: "Job Search",
-    role: "Tìm tin tuyển dụng phù hợp với yêu cầu",
+    role: "Tìm tin tuyển dụng, cho biết nhu cầu thị trường theo kỹ năng",
     icon: "search",
-  },
-  {
-    id: "jd_parser_agent",
-    name: "JD Parser",
-    role: "Tách yêu cầu từ JD, đánh dấu JD thiếu dữ liệu",
-    icon: "list-check",
   },
   {
     id: "matching_agent",
     name: "Matching",
-    role: "Chấm điểm CV với từng JD theo bằng chứng",
+    role: "Chấm điểm CV với từng việc, kiểm chứng yêu cầu thiếu với CV Agent",
     icon: "target",
-  },
-  {
-    id: "cv_analyst_agent",
-    name: "CV Analyst",
-    role: "Đánh giá CV: điểm mạnh, điểm yếu, cách sửa",
-    icon: "pen",
   },
   {
     id: "career_advisor_agent",
     name: "Career Advisor",
-    role: "Lập lộ trình kỹ năng và nghề nghiệp",
+    role: "Lập lộ trình kỹ năng theo nhu cầu thị trường",
     icon: "trend",
   },
   {
     id: "cover_letter_agent",
     name: "Cover Letter Writer",
-    role: "Viết thư ứng tuyển bám sát CV",
+    role: "Viết thư ứng tuyển, chỉ dùng chi tiết CV Agent xác nhận",
     icon: "mail",
   },
   {
@@ -64,16 +46,10 @@ export const AGENTS = [
     role: "Kiểm duyệt chất lượng, gửi lại việc khi chưa đạt",
     icon: "check",
   },
-  {
-    id: "final_recommendation_agent",
-    name: "Final Answer",
-    role: "Tổng hợp câu trả lời cuối cùng",
-    icon: "flag",
-  },
 ];
 
 const AGENT_BY_ID = new Map(AGENTS.map((agent) => [agent.id, agent]));
-const ALWAYS_SHOWN = new Set(["orchestrator_agent", "final_recommendation_agent"]);
+const ALWAYS_SHOWN = new Set(["orchestrator_agent"]);
 
 export function agentName(id) {
   if (id === "user") {
@@ -89,15 +65,32 @@ export const GOAL_LABELS = {
   review_cv: "Nhận xét CV",
   career_plan: "Lộ trình nghề nghiệp",
   cover_letter: "Thư ứng tuyển",
+  critique: "Phản biện kết quả",
   general: "Hỏi đáp",
 };
 
 export const MESSAGE_KIND_LABELS = {
   task: "Giao việc",
   result: "Báo cáo",
-  feedback: "Phản hồi",
-  inform: "Kế hoạch",
+  feedback: "Yêu cầu làm lại",
+  query: "Hỏi",
+  answer: "Trả lời",
+  critique: "Phản biện",
+  inform: "Thông báo",
   final: "Kết quả",
+};
+
+/** How an agent answered the user's objection. */
+export const CRITIQUE_VERDICT_LABELS = {
+  accepted: "Đồng ý",
+  partial: "Đồng ý một phần",
+  rejected: "Chưa đồng ý",
+};
+
+export const CRITIQUE_VERDICT_TONES = {
+  accepted: "tone-good",
+  partial: "tone-partial",
+  rejected: "tone-low",
 };
 
 export const RUN_STATUS_LABELS = {
@@ -190,16 +183,18 @@ export function isPlanned(run) {
 
 /**
  * The agents of a run, in workflow order. Before the plan is known every
- * agent is listed; afterwards only the Orchestrator, the planned agents and
- * the final answer (skipped agents are left out).
+ * agent is listed; afterwards the Orchestrator, the planned agents and any
+ * agent another agent consulted (skipped agents are left out).
  */
 export function pipelineSteps(run) {
   const byAgent = new Map(
     (Array.isArray(run?.steps) ? run.steps : []).map((step) => [step.agent, step]),
   );
   const planned = isPlanned(run) ? new Set(run.plan ?? []) : null;
+  const consulted = (id) => (byAgent.get(id)?.runs ?? 0) > 0;
   return AGENTS.filter(
-    (agent) => !planned || ALWAYS_SHOWN.has(agent.id) || planned.has(agent.id),
+    (agent) =>
+      !planned || ALWAYS_SHOWN.has(agent.id) || planned.has(agent.id) || consulted(agent.id),
   )
     .map((agent) => ({
       ...agent,
@@ -227,6 +222,88 @@ export function reviewerLoops(messages) {
     }));
 }
 
+const WORKERS = new Set(AGENTS.map((agent) => agent.id).filter((id) => id !== "orchestrator_agent"));
+
+/**
+ * Exchanges between agents, for the trace: a question and its answer
+ * (Matching -> CV Agent, Career Advisor -> Job Search...), a request from one
+ * agent to another and whether the Orchestrator passed it on.
+ */
+export function agentExchanges(messages) {
+  const items = Array.isArray(messages) ? messages : [];
+  const bySeq = new Map(items.map((message) => [message?.seq, message]));
+  const exchanges = [];
+  for (const message of items) {
+    if (message?.kind === "answer" && message.receiver !== "user") {
+      const question = bySeq.get(message.reply_to);
+      if (question?.kind !== "query") {
+        continue;
+      }
+      exchanges.push({
+        type: "question",
+        seq: question.seq,
+        from: question.sender,
+        to: question.receiver,
+        fromName: agentName(question.sender),
+        toName: agentName(question.receiver),
+        question: question.content,
+        answer: message.content,
+        found: message.data?.found ?? message.status === "ok",
+      });
+    } else if (
+      message?.kind === "feedback" &&
+      WORKERS.has(message.sender) &&
+      WORKERS.has(message.receiver) &&
+      message.sender !== "reviewer_agent"
+    ) {
+      const declined = items.find(
+        (item) => item?.kind === "inform" && item.reply_to === message.seq && item.data?.declined,
+      );
+      const honoured = items.find(
+        (item) => item?.kind === "task" && item.data?.feedback_seq === message.seq,
+      );
+      exchanges.push({
+        type: "request",
+        seq: message.seq,
+        from: message.sender,
+        to: message.receiver,
+        fromName: agentName(message.sender),
+        toName: agentName(message.receiver),
+        question: message.content,
+        answer: declined
+          ? `Orchestrator không chuyển: ${declined.data?.reason ?? declined.content}`
+          : honoured
+            ? "Orchestrator đã chuyển đề nghị"
+            : "",
+        found: Boolean(honoured),
+      });
+    }
+  }
+  return exchanges;
+}
+
+/** The user's critique and the answers of the agents it went to. */
+export function critiqueExchange(messages) {
+  const items = Array.isArray(messages) ? messages : [];
+  const critique = items.find((message) => message?.kind === "critique");
+  if (!critique) {
+    return null;
+  }
+  return {
+    to: critique.receiver,
+    toName: agentName(critique.receiver),
+    content: critique.content,
+    claimedSkills: critique.data?.claimed_skills ?? [],
+    answers: items
+      .filter((message) => message?.kind === "answer" && message.reply_to === critique.seq)
+      .map((message) => ({
+        agent: message.sender,
+        verdict: message.data?.verdict ?? null,
+        reply: message.content,
+      })),
+  };
+}
+
 /** What the Orchestrator understood and planned (its "inform" message). */
 export function orchestratorPlan(run) {
   const inform = (Array.isArray(run?.messages) ? run.messages : []).find(
@@ -238,6 +315,7 @@ export function orchestratorPlan(run) {
         goals: inform.data?.goals ?? run?.goals ?? [],
         plan: inform.data?.plan ?? run?.plan ?? [],
         missingInputs: inform.data?.missing_inputs ?? [],
+        critiqueAspect: inform.data?.critique_aspect ?? null,
         source: inform.data?.source ?? null,
       }
     : null;
@@ -249,11 +327,12 @@ export function progressLine(run) {
     return "Orchestrator đang phân tích yêu cầu của bạn…";
   }
   const agent = run?.current_agent;
-  if (!agent || agent === "orchestrator_agent") {
-    return "Orchestrator đang điều phối bước tiếp theo…";
+  if (!agent) {
+    // The Orchestrator finished dispatching and composes the answer.
+    return "Orchestrator đang tổng hợp câu trả lời…";
   }
-  if (agent === "final_recommendation_agent") {
-    return "Đang tổng hợp câu trả lời…";
+  if (agent === "orchestrator_agent") {
+    return "Orchestrator đang điều phối bước tiếp theo…";
   }
   return `${agentName(agent)} đang làm việc…`;
 }

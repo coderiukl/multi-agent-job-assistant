@@ -1,6 +1,6 @@
 import logging
 
-from app.agents.career_advice_agent import CareerAdviceAgent
+from app.tools.career_plan_writer import CareerPlanWriter
 from app.schemas.career_advice import (
     AdvicePriority,
     CareerAdviceAssessment,
@@ -21,7 +21,7 @@ PRIORITY_ORDER: dict[AdvicePriority, int] = {
 
 
 class CareerAdviceService:
-    def __init__(self, *, agent: CareerAdviceAgent) -> None:
+    def __init__(self, *, agent: CareerPlanWriter) -> None:
         self._agent = agent
 
     async def advise(self, advice_input: CareerAdviceInput) -> CareerAdviceResult:

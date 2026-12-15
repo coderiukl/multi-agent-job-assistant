@@ -1,15 +1,20 @@
-from app.agents.cv_parser_agent import CVParserAgent
+"""The agents of the job assistant (see ``app.agents.base`` for what makes a
+component an agent). Single-step components they call are in ``app.tools``."""
+
+from app.agents.career_advisor_agent import CareerAdvisorAgent
+from app.agents.cover_letter_writer_agent import CoverLetterWriterAgent
+from app.agents.cv_agent import CVAgent
 from app.agents.job_search_agent import JobSearchAgent
-from app.agents.job_matching_agent import JobMatchingAgent
-from app.agents.cv_analysis_agent import CVAnalysisAgent
-from app.agents.career_advice_agent import CareerAdviceAgent
-from app.agents.cover_letter_agent import CoverLetterAgent
+from app.agents.matching_agent import MatchingAgent
+from app.agents.orchestrator_agent import OrchestratorAgent
+from app.agents.reviewer_agent import ReviewerAgent
 
 __all__ = [
-    "CVParserAgent", 
+    "CVAgent",
+    "CareerAdvisorAgent",
+    "CoverLetterWriterAgent",
     "JobSearchAgent",
-    "JobMatchingAgent", 
-    "CVAnalysisAgent", 
-    "CareerAdviceAgent",
-    "CoverLetterAgent",
+    "MatchingAgent",
+    "OrchestratorAgent",
+    "ReviewerAgent",
 ]

@@ -1,48 +1,58 @@
 """Nodes of the job assistant workflow: one node per agent.
 
-Every node reads the shared state, does its agent's work, posts its messages
-to the shared log and returns a state update. Workers answer the message
-that set them to work (the Orchestrator's task or the Reviewer's feedback)
-and report to the Orchestrator.
+Every node reads the shared state (the blackboard), runs its agent, posts the
+agent's messages to the shared log and returns a state update. Workers answer
+the message that set them to work (the Orchestrator's task or the Reviewer's
+feedback) and report to the Orchestrator.
+
+Agents also talk to each other while they work. A node hands its agent a
+callback that runs another agent and posts the exchange to the log:
+
+* Matching / Cover Letter Writer -> CV Agent: ``query`` / ``answer`` (does the
+  CV show this requirement / support this claim?)
+* Career Advisor -> Job Search: ``query`` / ``answer`` (how many open jobs ask
+  for these skills?)
+* Matching -> Job Search: ``feedback`` (search again, these jobs fit poorly),
+  which the Orchestrator honours or declines.
+* User -> the agent that produced a disputed result: ``critique``, answered
+  with an ``answer`` that accepts, partially accepts or rejects it.
 """
 
 import asyncio
 import logging
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from typing import Any, Protocol
 
-from app.agents.candidate_profiler_agent import CandidateProfilerAgent
-from app.agents.final_recommendation_agent import FinalRecommendationAgent
-from app.agents.jd_parser_agent import JDParserAgent
-from app.agents.job_search_agent import JobSearchAgent
+from app.agents.career_advisor_agent import CareerAdvisorAgent, CareerContext
+from app.agents.cover_letter_writer_agent import CoverLetterWriterAgent, LetterContext
+from app.agents.cv_agent import CVAgent, assess_completeness, describe_completeness
+from app.agents.job_search_agent import JobSearchAgent, skill_demand
+from app.agents.matching_agent import MatchingAgent, MatchingContext
 from app.agents.orchestrator_agent import (
     OrchestratorAgent,
     RequestContext,
     plan_steps,
+    request_key,
     runnable_goals,
 )
 from app.agents.reviewer_agent import ReviewerAgent, ReviewerView
-from app.core.exceptions import AppException, ResourceNotFoundException
+from app.core.exceptions import AppException
 from app.graphs.recommendation.state import RecommendationState
-from app.repositories.cv import CVRepository
 from app.schemas.agent_protocol import MessageKind, ReportStatus
-from app.schemas.career_advice import CareerAdviceInput, CareerAdviceResult
-from app.schemas.cover_letter import CoverLetterInput, CoverLetterResult
-from app.schemas.cv_analysis import CVAnalysisInput, CVAnalysisResult
 from app.schemas.cv_profile import CVProfile
-from app.schemas.job_matching import JobMatchingInput, JobMatchingResult
 from app.schemas.job_search import JobSearchFilters, JobSearchRequest, JobSearchResult
 from app.schemas.job_search_context import JobSearchContext
 from app.schemas.recommendation import (
-    CV_SECTION_GAP_LABELS,
+    CRITIQUE_OWNERS,
     PIPELINE_STEPS,
     USER_GOAL_LABELS,
     CandidateProfile,
-    CVCompleteness,
-    CVSectionGap,
+    CritiqueResponse,
+    CritiqueVerdict,
+    CVEvidenceAnswer,
+    FinalRecommendation,
     FoundJob,
-    JobMatchOutcome,
     JobPosting,
     MatchOutcomeStatus,
     ParsedJob,
@@ -52,21 +62,24 @@ from app.schemas.recommendation import (
     RequestAnalysis,
     ReviewTarget,
     SearchRound,
+    MarketOutlook,
+    SkillDemand,
     UserGoal,
+    CritiqueAspect,
     downstream_of,
 )
 from app.services.job_search_context import build_job_search_context
+from app.tools.answer_composer import AnswerComposer
+from app.tools.candidate_profiler import CandidateProfiler
+from app.tools.jd_parser import JDParser
 from app.utils.pipeline_messages import PipelineOutbox, latest_message
 
 logger = logging.getLogger(__name__)
 
 AGENT_NAMES: dict[PipelineAgent, str] = {
-    PipelineAgent.CV_PARSER: "CV Parser",
-    PipelineAgent.CANDIDATE_PROFILER: "Candidate Profiler",
+    PipelineAgent.CV: "CV Agent",
     PipelineAgent.JOB_SEARCH: "Job Search",
-    PipelineAgent.JD_PARSER: "JD Parser",
     PipelineAgent.MATCHING: "Matching",
-    PipelineAgent.CV_ANALYST: "CV Analyst",
     PipelineAgent.CAREER_ADVISOR: "Career Advisor",
     PipelineAgent.COVER_LETTER_WRITER: "Cover Letter Writer",
     PipelineAgent.REVIEWER: "Reviewer",
@@ -76,13 +89,20 @@ MISSING_INPUT_TEXT = {
     "cv": "CV",
     "job_description": "JD hoặc công việc cụ thể",
     "search_topic": "loại công việc muốn tìm",
+    "previous_result": "kết quả trước để xem lại",
 }
 
+WORKERS = frozenset(
+    {
+        PipelineAgent.CV,
+        PipelineAgent.JOB_SEARCH,
+        PipelineAgent.MATCHING,
+        PipelineAgent.CAREER_ADVISOR,
+        PipelineAgent.COVER_LETTER_WRITER,
+    }
+)
 
-class CVReparser(Protocol):
-    async def reparse(
-        self, cv_id: str, *, feedback: str | None
-    ) -> CVProfile | None: ...
+AskCV = Callable[[str, list[str]], Awaitable[tuple[CVEvidenceAnswer, CVProfile]]]
 
 
 class JobSearchExecutor(Protocol):
@@ -91,80 +111,9 @@ class JobSearchExecutor(Protocol):
     ) -> JobSearchResult: ...
 
 
-class JobMatcher(Protocol):
-    async def match(self, matching_input: JobMatchingInput) -> JobMatchingResult: ...
-
-
-class CVAnalyzer(Protocol):
-    async def analyze(self, analysis_input: CVAnalysisInput) -> CVAnalysisResult: ...
-
-
-class CareerAdvisor(Protocol):
-    async def advise(self, advice_input: CareerAdviceInput) -> CareerAdviceResult: ...
-
-
-class CoverLetterGenerator(Protocol):
-    async def generate(self, letter_input: CoverLetterInput) -> CoverLetterResult: ...
-
-
 # --------------------------------------------------------------------------
 # Pure helpers
 # --------------------------------------------------------------------------
-def assess_completeness(profile: CVProfile) -> CVCompleteness:
-    missing: list[CVSectionGap] = []
-    if not profile.skills:
-        missing.append(CVSectionGap.SKILLS)
-    if not profile.work_experiences and not profile.projects:
-        missing.append(CVSectionGap.EXPERIENCE_OR_PROJECTS)
-    if not profile.educations:
-        missing.append(CVSectionGap.EDUCATION)
-    return CVCompleteness(
-        skills=len(profile.skills),
-        work_experiences=len(profile.work_experiences),
-        projects=len(profile.projects),
-        educations=len(profile.educations),
-        certifications=len(profile.certifications),
-        languages=len(profile.languages),
-        has_summary=bool(profile.professional_summary),
-        needs_review=profile.needs_review,
-        missing_sections=missing,
-    )
-
-
-def _profile_size(profile: CVProfile) -> int:
-    return (
-        len(profile.skills)
-        + len(profile.work_experiences)
-        + len(profile.projects)
-        + len(profile.educations)
-        + len(profile.certifications)
-        + len(profile.languages)
-    )
-
-
-def is_better_profile(new: CVProfile, old: CVProfile) -> bool:
-    """A re-read CV replaces the saved one only when it fills a missing
-    section, or keeps the same sections with more content."""
-    new_missing = len(assess_completeness(new).missing_sections)
-    old_missing = len(assess_completeness(old).missing_sections)
-    if new_missing != old_missing:
-        return new_missing < old_missing
-    return _profile_size(new) > _profile_size(old)
-
-
-def describe_completeness(completeness: CVCompleteness) -> str:
-    counts = (
-        f"{completeness.skills} kỹ năng, {completeness.work_experiences} kinh nghiệm, "
-        f"{completeness.projects} dự án, {completeness.educations} học vấn"
-    )
-    if completeness.missing_sections:
-        missing = ", ".join(
-            CV_SECTION_GAP_LABELS[gap] for gap in completeness.missing_sections
-        )
-        return f"CV có {counts}; còn thiếu: {missing}."
-    return f"CV có {counts}; đủ các phần cần cho so khớp."
-
-
 def mark_done(
     completed: Sequence[PipelineAgent] | None, agent: PipelineAgent
 ) -> list[PipelineAgent]:
@@ -183,9 +132,13 @@ def mark_stale(
 
 
 def resolve_target_jobs(
-    analysis: RequestAnalysis, request: str, previous: Sequence[JobPosting]
+    analysis: RequestAnalysis,
+    request: str,
+    previous: Sequence[JobPosting],
+    previous_result: FinalRecommendation | None = None,
 ) -> list[JobPosting]:
-    """Jobs the user named: a pasted job description or earlier jobs."""
+    """Jobs the request is about: a pasted job description, earlier jobs it
+    names, or, for a critique, the jobs (or the letter's job) it disputes."""
     targets: list[JobPosting] = []
     if analysis.jd_in_message and request.strip():
         targets.append(JobPosting.from_text(request, title=analysis.target_role))
@@ -193,19 +146,39 @@ def resolve_target_jobs(
         index = int(ref[1:]) - 1
         if 0 <= index < len(previous):
             targets.append(previous[index].model_copy(update={"origin": "previous"}))
+    if UserGoal.CRITIQUE in analysis.goals and previous_result is not None:
+        aspect = analysis.critique_aspect
+        if aspect == CritiqueAspect.JOB_FIT and not analysis.job_refs:
+            by_id = {job.job_id: job for job in previous}
+            for item in previous_result.recommended_jobs[:3]:
+                if item.job_id in by_id:
+                    targets.append(
+                        by_id[item.job_id].model_copy(update={"origin": "previous"})
+                    )
+        if (
+            aspect == CritiqueAspect.COVER_LETTER
+            and not targets
+            and previous_result.cover_letter_job is not None
+        ):
+            targets.append(
+                previous_result.cover_letter_job.model_copy(update={"origin": "previous"})
+            )
     unique: dict[str, JobPosting] = {}
     for job in targets:
         unique.setdefault(job.job_id, job)
     return list(unique.values())
 
 
-def market_notes(parsed_jobs: Sequence[ParsedJob], role: str | None) -> list[str]:
-    """What the found job posts ask for, for the Career Advisor."""
+def market_summary(
+    parsed_jobs: Sequence[ParsedJob], role: str | None
+) -> tuple[list[str], list[str]]:
+    """What the found job posts ask for: notes for the Career Advisor and the
+    most requested skills."""
     usable = [job for job in parsed_jobs if job.quality.is_sufficient] or list(
         parsed_jobs
     )
     if not usable:
-        return []
+        return [], []
     skills: Counter[str] = Counter()
     labels: dict[str, str] = {}
     for job in usable:
@@ -222,26 +195,93 @@ def market_notes(parsed_jobs: Sequence[ParsedJob], role: str | None) -> list[str
     ]
     if top:
         notes.append("Kỹ năng được yêu cầu nhiều nhất: " + ", ".join(top) + ".")
-    return notes
+    return notes, top
 
 
-def _work_order(
+def work_order(
     messages: Sequence[PipelineMessage], agent: PipelineAgent
-) -> PipelineMessage | None:
-    """The latest task or feedback that set ``agent`` to work."""
-    return latest_message(
+) -> tuple[PipelineMessage | None, PipelineMessage | None]:
+    """The latest task or feedback that set ``agent`` to work, and the
+    feedback it carries (a Reviewer's feedback, or another agent's request
+    the Orchestrator passed on)."""
+    order = latest_message(
         messages, receiver=agent, kinds=(MessageKind.TASK, MessageKind.FEEDBACK)
     )
+    if order is None:
+        return None, None
+    if order.kind == MessageKind.FEEDBACK:
+        return order, order
+    seq = order.data.get("feedback_seq")
+    if seq:
+        return order, next((item for item in messages if item.seq == seq), None)
+    return order, None
 
 
-def _feedback(order: PipelineMessage | None) -> PipelineMessage | None:
-    return order if order is not None and order.kind == MessageKind.FEEDBACK else None
+def open_critique(
+    messages: Sequence[PipelineMessage], agent: PipelineAgent
+) -> PipelineMessage | None:
+    """The user's critique addressed to ``agent`` that it has not answered."""
+    critique = latest_message(messages, receiver=agent, kinds=(MessageKind.CRITIQUE,))
+    if critique is None:
+        return None
+    answered = any(
+        item.kind == MessageKind.ANSWER and item.reply_to == critique.seq
+        for item in messages
+    )
+    return None if answered else critique
+
+
+def pending_requests(
+    messages: Sequence[PipelineMessage], handled: Sequence[int]
+) -> list[PipelineMessage]:
+    """Requests between worker agents the Orchestrator has not handled."""
+    done = set(handled)
+    return [
+        item
+        for item in messages
+        if item.kind == MessageKind.FEEDBACK
+        and item.sender in WORKERS
+        and item.receiver in WORKERS
+        and item.seq not in done
+    ]
+
+
+def agent_exchanges(messages: Sequence[PipelineMessage]) -> list[str]:
+    """The agents' questions, answers and requests, for the final answer."""
+    by_seq = {item.seq: item for item in messages}
+    lines: list[str] = []
+    for item in messages:
+        if (
+            item.kind == MessageKind.ANSWER
+            and item.receiver != PipelineAgent.USER
+            and item.reply_to in by_seq
+        ):
+            question = by_seq[item.reply_to]
+            lines.append(
+                f"{question.sender.value} asked {question.receiver.value}: "
+                f"{question.content[:160]} -> {item.content[:220]}"
+            )
+        elif item.kind == MessageKind.FEEDBACK:
+            lines.append(
+                f"{item.sender.value} asked {item.receiver.value} to redo its work: "
+                f"{item.content[:220]}"
+            )
+        elif item.kind == MessageKind.INFORM and item.data.get("declined"):
+            lines.append(f"orchestrator_agent declined a request: {item.content[:220]}")
+    return lines[-10:]
+
+
+def with_response(
+    responses: Sequence[CritiqueResponse] | None, response: CritiqueResponse
+) -> list[CritiqueResponse]:
+    kept = [item for item in responses or [] if item.agent != response.agent]
+    return [*kept, response]
 
 
 def _ensure_cv_profile(state: RecommendationState) -> CVProfile:
     profile = state.get("cv_profile")
     if profile is None:
-        raise ValueError("The CV Parser Agent must run before this agent.")
+        raise ValueError("The CV Agent must run before this agent.")
     return profile
 
 
@@ -257,43 +297,35 @@ class RecommendationNodes:
     def __init__(
         self,
         *,
-        cv_repository: CVRepository,
-        profiler: CandidateProfilerAgent,
+        cv_agent: CVAgent,
         job_search_service: JobSearchExecutor,
-        matching_service: JobMatcher,
+        matching_agent: MatchingAgent,
         reviewer: ReviewerAgent,
-        final_agent: FinalRecommendationAgent,
+        composer: AnswerComposer,
         orchestrator: OrchestratorAgent | None = None,
-        jd_parser: JDParserAgent | None = None,
         job_search_agent: JobSearchAgent | None = None,
-        cv_reparser: CVReparser | None = None,
-        cv_analyzer: CVAnalyzer | None = None,
-        career_advisor: CareerAdvisor | None = None,
-        cover_letter_writer: CoverLetterGenerator | None = None,
+        career_advisor: CareerAdvisorAgent | None = None,
+        cover_letter_writer: CoverLetterWriterAgent | None = None,
+        jd_parser: JDParser | None = None,
         max_matches: int = 5,
         min_usable_jds: int = 3,
         max_revisions: int = 1,
         search_page_size: int = 10,
-        matching_timeout_seconds: float = 180.0,
     ) -> None:
-        self._cv_repository = cv_repository
-        self._profiler = profiler
+        self._cv_agent = cv_agent
         self._job_search_service = job_search_service
-        self._matching_service = matching_service
+        self._matching_agent = matching_agent
         self._reviewer = reviewer
-        self._final_agent = final_agent
+        self._composer = composer
         self._orchestrator = orchestrator or OrchestratorAgent()
-        self._jd_parser = jd_parser or JDParserAgent()
         self._job_search_agent = job_search_agent
-        self._cv_reparser = cv_reparser
-        self._cv_analyzer = cv_analyzer
         self._career_advisor = career_advisor
         self._cover_letter_writer = cover_letter_writer
+        self._jd_parser = jd_parser or JDParser()
         self._max_matches = max_matches
         self._min_usable_jds = min_usable_jds
         self._max_revisions = max_revisions
         self._search_page_size = search_page_size
-        self._matching_timeout_seconds = matching_timeout_seconds
 
     # ------------------------------------------------------------------
     # Orchestrator Agent
@@ -314,28 +346,99 @@ class RecommendationNodes:
                     FoundJob(job=job, search_round=0, search_rank=rank)
                     for rank, job in enumerate(targets, start=1)
                 ],
-                completed_steps=[],
             )
             completed: list[PipelineAgent] = []
         else:
             completed = list(state.get("completed_steps") or [])
 
-        steps_taken = state.get("steps_taken", 0)
-        decision = self._orchestrator.decide(
-            plan=plan, completed=completed, steps_taken=steps_taken
+        handled = list(state.get("handled_requests") or [])
+        request_counts = dict(state.get("request_counts") or {})
+        retry_counts = dict(state.get("retry_counts") or {})
+        pending = pending_requests(outbox.messages, handled)
+        last_report = latest_message(
+            outbox.messages,
+            receiver=PipelineAgent.ORCHESTRATOR,
+            kinds=(MessageKind.RESULT,),
         )
+        steps_taken = state.get("steps_taken", 0)
+
+        decision = await self._orchestrator.decide(
+            plan=plan,
+            completed=completed,
+            steps_taken=steps_taken,
+            request=analysis.summary,
+            pending=pending,
+            last_report=last_report,
+            retry_counts=retry_counts,
+            request_counts=request_counts,
+        )
+        option = decision.option
+        decision_data = {
+            "reason": decision.reason,
+            "source": decision.source.value,
+            "options": [
+                f"{item.kind}:{item.agent.value if item.agent else 'finish'}"
+                for item in decision.options
+            ],
+        }
+
+        # A request the Orchestrator does not pass on is declined, with why.
+        for message in pending:
+            handled.append(message.seq)
+            if option.request is not None and option.request.seq == message.seq:
+                continue
+            outbox.post(
+                sender=PipelineAgent.ORCHESTRATOR,
+                receiver=message.sender,
+                kind=MessageKind.INFORM,
+                content=(
+                    f"Không chuyển đề nghị tới {message.receiver.value}: "
+                    f"{decision.reason}"
+                ),
+                reply_to=message.seq,
+                data={**decision_data, "declined": True},
+            )
+
+        result: dict[str, Any] = {
+            **update,
+            "steps_taken": steps_taken + 1,
+            "handled_requests": handled,
+        }
+        if decision.finished:
+            return {
+                **result,
+                **outbox.update(),
+                "completed_steps": completed,
+                "next_agent": None,
+                "finish_reason": decision.reason,
+            }
+
+        agent = option.agent
+        assert agent is not None
+        task_data = dict(decision_data)
+        if option.kind == "request" and option.request is not None:
+            key = request_key(option.request)
+            request_counts[key] = request_counts.get(key, 0) + 1
+            task_data["feedback_seq"] = option.request.seq
+            task_data["requested_by"] = option.request.sender.value
+            completed = mark_stale(completed, agent)
+        elif option.kind == "retry":
+            retry_counts[agent.value] = retry_counts.get(agent.value, 0) + 1
+            completed = mark_stale(completed, agent)
         outbox.post(
             sender=PipelineAgent.ORCHESTRATOR,
-            receiver=decision.agent,
+            receiver=agent,
             kind=MessageKind.TASK,
-            content=decision.task,
-            data={"reason": decision.reason},
+            content=option.task,
+            data=task_data,
         )
         return {
-            **update,
+            **result,
             **outbox.update(),
-            "next_agent": decision.agent,
-            "steps_taken": steps_taken + 1,
+            "completed_steps": completed,
+            "request_counts": request_counts,
+            "retry_counts": retry_counts,
+            "next_agent": agent,
         }
 
     async def _plan(
@@ -344,6 +447,7 @@ class RecommendationNodes:
         request = (state.get("request") or "").strip()
         has_cv = bool(state.get("cv_id"))
         previous = list(state.get("previous_jobs") or [])
+        previous_result = state.get("previous_result")
         user_message = outbox.post(
             sender=PipelineAgent.USER,
             receiver=PipelineAgent.ORCHESTRATOR,
@@ -358,17 +462,24 @@ class RecommendationNodes:
                 has_cv=has_cv,
                 history=state.get("history") or [],
                 previous_jobs=previous,
+                previous=previous_result,
             )
         )
-        targets = resolve_target_jobs(analysis, request, previous)
+        targets = resolve_target_jobs(analysis, request, previous, previous_result)
+        aspect = analysis.critique_aspect
         goals, missing = runnable_goals(
             analysis.goals,
             has_cv=has_cv,
             has_target_job=bool(targets),
             has_topic=bool(analysis.search_query or analysis.target_role),
+            has_previous=previous_result is not None,
+            critique_aspect=aspect,
         )
         analysis = analysis.model_copy(update={"missing_inputs": missing})
-        plan = plan_steps(goals, has_cv=has_cv)
+        critique_planned = UserGoal.CRITIQUE in goals and aspect is not None
+        plan = plan_steps(
+            goals, has_cv=has_cv, critique_aspect=aspect if critique_planned else None
+        )
 
         goal_text = ", ".join(USER_GOAL_LABELS[goal] for goal in analysis.goals)
         plan_text = (
@@ -397,157 +508,282 @@ class RecommendationNodes:
                 "plan": [step.value for step in plan],
                 "missing_inputs": [item.value for item in missing],
                 "target_jobs": [job.title for job in targets],
+                "critique_aspect": aspect.value if aspect else None,
                 "source": analysis.source,
             },
         )
+
+        # The user's objection goes to the agent that produced the result.
+        if critique_planned and aspect is not None:
+            owner = CRITIQUE_OWNERS[aspect]
+            if owner in plan:
+                outbox.post(
+                    sender=PipelineAgent.USER,
+                    receiver=owner,
+                    kind=MessageKind.CRITIQUE,
+                    content=analysis.critique or request or "(phản biện)",
+                    reply_to=user_message.seq,
+                    data={
+                        "aspect": aspect.value,
+                        "claimed_skills": analysis.claimed_skills,
+                        "job_refs": analysis.job_refs,
+                    },
+                )
         return analysis, plan, targets
 
     # ------------------------------------------------------------------
-    # CV Parser Agent
+    # Consulting other agents (callbacks handed to an agent)
     # ------------------------------------------------------------------
-    async def parse_cv(self, state: RecommendationState) -> dict[str, Any]:
+    def _cv_consultant(
+        self,
+        state: RecommendationState,
+        outbox: PipelineOutbox,
+        asker: PipelineAgent,
+        box: dict[str, CVProfile],
+    ) -> AskCV | None:
         cv_id = state.get("cv_id")
         if not cv_id:
-            raise ValueError("The CV Parser Agent needs an attached CV.")
-        outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.CV_PARSER)
-        feedback = _feedback(order)
+            return None
 
-        profile = state.get("cv_profile")
-        source = "state"
-        if profile is None:
-            # The upload task already ran the CV Parser on the file.
-            profile = await self._cv_repository.get(cv_id)
-            source = "upload"
-        if profile is None and self._cv_reparser is not None:
-            profile = await self._cv_reparser.reparse(cv_id, feedback=None)
-            source = "file"
-        if profile is None:
-            raise ResourceNotFoundException(resource="CV profile", identifier=cv_id)
-
-        reparsed = False
-        improved = False
-        if feedback is not None and self._cv_reparser is not None:
-            reparsed = True
+        async def ask(question: str, terms: list[str]) -> tuple[CVEvidenceAnswer, CVProfile]:
+            query = outbox.post(
+                sender=asker,
+                receiver=PipelineAgent.CV,
+                kind=MessageKind.QUERY,
+                content=question,
+                data={"terms": terms},
+            )
             try:
-                candidate = await self._cv_reparser.reparse(
-                    cv_id, feedback=feedback.content
+                result = await self._cv_agent.answer(
+                    cv_id=cv_id,
+                    profile=box["profile"],
+                    question=question,
+                    terms=terms,
+                    asker=asker,
                 )
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.warning(
-                    "CV re-parse after review failed",
-                    extra={"cv_id": cv_id, "error_type": type(exc).__name__},
+                    "CV Agent could not answer", extra={"error_type": type(exc).__name__}
                 )
-                candidate = None
-            if candidate is not None and is_better_profile(candidate, profile):
-                profile = candidate
-                improved = True
-                await self._cv_repository.save(cv_id, profile)
-
-        completeness = assess_completeness(profile)
-        summary = describe_completeness(completeness)
-        if feedback is not None:
-            if improved:
-                content = f"Đã đọc lại CV theo phản hồi của Reviewer. {summary}"
-                status = ReportStatus.OK
-            else:
-                content = (
-                    "Đã đọc lại CV theo phản hồi của Reviewer nhưng file gốc không "
-                    f"có thêm thông tin. {summary}"
-                    if reparsed
-                    else f"Không thể đọc lại file CV gốc. {summary}"
+                answer = CVEvidenceAnswer(
+                    found=False, answer="CV Agent không trả lời được câu hỏi này."
                 )
-                status = ReportStatus.NO_RESULTS
-        else:
-            content = summary
-            status = (
-                ReportStatus.OK
-                if completeness.is_sufficient
-                else ReportStatus.LOW_QUALITY
+                outbox.post(
+                    sender=PipelineAgent.CV,
+                    receiver=asker,
+                    kind=MessageKind.ANSWER,
+                    content=answer.answer,
+                    status=ReportStatus.FAILED,
+                    reply_to=query.seq,
+                    data={"found": False, "error": _error_code(exc)},
+                )
+                return answer, box["profile"]
+            box["profile"] = result.profile
+            answer = result.answer
+            outbox.post(
+                sender=PipelineAgent.CV,
+                receiver=asker,
+                kind=MessageKind.ANSWER,
+                content=answer.answer,
+                status=ReportStatus.OK if answer.found else ReportStatus.NO_RESULTS,
+                reply_to=query.seq,
+                data={
+                    "found": answer.found,
+                    "evidence": answer.evidence,
+                    "added_skill": answer.added_skill,
+                    "reread": answer.reread,
+                    "searches": result.searches,
+                    "decisions": result.outcome.trace(),
+                },
             )
+            return answer, result.profile
 
+        return ask
+
+    def _demand_consultant(
+        self, outbox: PipelineOutbox, location: str | None
+    ) -> Callable[[list[str], str], Awaitable[list[SkillDemand]]]:
+        async def ask(skills: list[str], reason: str) -> list[SkillDemand]:
+            query = outbox.post(
+                sender=PipelineAgent.CAREER_ADVISOR,
+                receiver=PipelineAgent.JOB_SEARCH,
+                kind=MessageKind.QUERY,
+                content=(
+                    f"Có bao nhiêu tin tuyển dụng đang yêu cầu: {', '.join(skills)}? "
+                    f"({reason})"
+                )[:2_000],
+                data={"skills": skills},
+            )
+            demand = await skill_demand(
+                self._job_search_service,
+                skills,
+                locations=[location] if location else None,
+            )
+            outbox.post(
+                sender=PipelineAgent.JOB_SEARCH,
+                receiver=PipelineAgent.CAREER_ADVISOR,
+                kind=MessageKind.ANSWER,
+                content=(
+                    "; ".join(f"{item.skill}: {item.jobs} việc" for item in demand)
+                    or "Không đếm được nhu cầu cho các kỹ năng này."
+                ),
+                status=ReportStatus.OK if demand else ReportStatus.NO_RESULTS,
+                reply_to=query.seq,
+                data={"demand": [item.model_dump(mode="json") for item in demand]},
+            )
+            return demand
+
+        return ask
+
+    def _post_critique_answer(
+        self,
+        outbox: PipelineOutbox,
+        critique: PipelineMessage,
+        response: CritiqueResponse,
+    ) -> None:
         outbox.post(
-            sender=PipelineAgent.CV_PARSER,
+            sender=response.agent,
+            receiver=PipelineAgent.USER,
+            kind=MessageKind.ANSWER,
+            content=response.reply,
+            status=(
+                ReportStatus.OK
+                if response.verdict != CritiqueVerdict.REJECTED
+                else ReportStatus.NO_RESULTS
+            ),
+            reply_to=critique.seq,
+            data={
+                "verdict": response.verdict.value,
+                "aspect": response.aspect.value,
+                "evidence": response.evidence,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # CV Agent
+    # ------------------------------------------------------------------
+    async def cv_agent(self, state: RecommendationState) -> dict[str, Any]:
+        cv_id = state.get("cv_id")
+        if not cv_id:
+            raise ValueError("The CV Agent needs an attached CV.")
+        outbox = PipelineOutbox(state)
+        order, feedback = work_order(outbox.messages, PipelineAgent.CV)
+        critique = open_critique(outbox.messages, PipelineAgent.CV)
+        analysis = state.get("analysis")
+        plan = list(state.get("plan") or [])
+        goals = list(analysis.goals) if analysis else []
+        previous_result = state.get("previous_result")
+
+        wants_review = UserGoal.REVIEW_CV in goals or critique is not None
+        needs_review = wants_review and (
+            state.get("cv_review") is None or feedback is not None or critique is not None
+        )
+        result = await self._cv_agent.work(
+            cv_id=cv_id,
+            profile=state.get("cv_profile"),
+            feedback=feedback.content if feedback else None,
+            needs_candidate=(
+                PipelineAgent.JOB_SEARCH in plan or PipelineAgent.CAREER_ADVISOR in plan
+            ),
+            candidate=state.get("candidate_profile"),
+            needs_review=needs_review,
+            request=self._request_text(state, "Nhận xét CV của tôi."),
+            critique=critique.content if critique else None,
+            claimed_skills=(critique.data.get("claimed_skills") or []) if critique else [],
+            previous_review=previous_result.cv_review if previous_result else None,
+        )
+
+        parts: list[str] = []
+        if feedback is not None:
+            parts.append(
+                "Đã đọc lại CV theo phản hồi và bổ sung thông tin."
+                if result.improved
+                else "Đã đọc lại file CV nhưng không có thêm thông tin."
+                if result.reread
+                else "Giữ hồ sơ CV đã lưu (đọc lại không giúp được)."
+            )
+        elif result.reread:
+            parts.append(
+                "Đã đọc lại file CV và bổ sung thông tin."
+                if result.improved
+                else "Đã đọc lại file CV nhưng không có thêm thông tin."
+            )
+        parts.append(describe_completeness(result.completeness))
+        candidate = result.candidate
+        if candidate is not None and candidate is not state.get("candidate_profile"):
+            parts.append(
+                f"Hồ sơ: {candidate.headline}; vị trí phù hợp: "
+                f"{', '.join(candidate.target_roles)}."
+            )
+        if result.review is not None:
+            parts.append(
+                f"Đánh giá CV: {result.review.overall_score:.0f}/100 "
+                f"({len(result.review.improvements)} đề xuất chỉnh sửa)."
+            )
+        elif needs_review:
+            parts.append("Không đánh giá được CV lần này.")
+
+        if feedback is not None and not result.improved:
+            status = ReportStatus.NO_RESULTS
+        elif needs_review and result.review is None:
+            status = ReportStatus.FAILED
+        elif not result.completeness.is_sufficient:
+            status = ReportStatus.LOW_QUALITY
+        else:
+            status = ReportStatus.OK
+        outbox.post(
+            sender=PipelineAgent.CV,
             receiver=PipelineAgent.ORCHESTRATOR,
             kind=MessageKind.RESULT,
-            content=content,
+            content=" ".join(parts),
             status=status,
             reply_to=order.seq if order else None,
             data={
-                "source": source,
-                "reparsed": reparsed,
-                "improved": improved,
+                "source": result.loaded_from,
+                "reread": result.reread,
+                "improved": result.improved,
                 "missing_sections": [
-                    gap.value for gap in completeness.missing_sections
+                    gap.value for gap in result.completeness.missing_sections
                 ],
-                "skills": completeness.skills,
-                "work_experiences": completeness.work_experiences,
-                "projects": completeness.projects,
-                "educations": completeness.educations,
+                "skills": result.completeness.skills,
+                "work_experiences": result.completeness.work_experiences,
+                "projects": result.completeness.projects,
+                "educations": result.completeness.educations,
+                "target_roles": candidate.target_roles if candidate else [],
+                "search_queries": candidate.search_queries if candidate else [],
+                "review_score": result.review.overall_score if result.review else None,
+                "decisions": result.outcome.trace() if result.outcome else [],
             },
         )
 
-        if feedback is not None and not improved:
+        update: dict[str, Any] = {
+            "cv_profile": result.profile,
+            "cv_completeness": result.completeness,
+            "candidate_profile": candidate,
+        }
+        errors = dict(state.get("agent_errors") or {})
+        if needs_review:
+            update["cv_review"] = result.review
+            if result.review_error:
+                errors[PipelineAgent.CV.value] = result.review_error
+            else:
+                errors.pop(PipelineAgent.CV.value, None)
+        update["agent_errors"] = errors
+        if critique is not None and result.critique is not None:
+            self._post_critique_answer(outbox, critique, result.critique)
+            update["critique_responses"] = with_response(
+                state.get("critique_responses"), result.critique
+            )
+
+        if feedback is not None and not result.improved:
             # An unchanged CV leaves every result valid: only the Reviewer
             # has to look again.
-            completed = [
-                step
-                for step in state.get("plan") or []
-                if step != PipelineAgent.REVIEWER
-            ]
+            completed = [step for step in plan if step != PipelineAgent.REVIEWER]
         else:
-            completed = mark_done(state.get("completed_steps"), PipelineAgent.CV_PARSER)
-        return {
-            **outbox.update(),
-            "cv_profile": profile,
-            "cv_completeness": completeness,
-            "completed_steps": completed,
-        }
-
-    # ------------------------------------------------------------------
-    # Candidate Profiler Agent
-    # ------------------------------------------------------------------
-    async def profile_candidate(self, state: RecommendationState) -> dict[str, Any]:
-        cv_profile = _ensure_cv_profile(state)
-        outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.CANDIDATE_PROFILER)
-
-        candidate = await self._profiler.profile(cv_profile)
-
-        experience = (
-            f"{candidate.years_of_experience:g} năm kinh nghiệm"
-            if candidate.years_of_experience
-            else "chưa có kinh nghiệm chính thức"
-        )
-        outbox.post(
-            sender=PipelineAgent.CANDIDATE_PROFILER,
-            receiver=PipelineAgent.ORCHESTRATOR,
-            kind=MessageKind.RESULT,
-            content=(
-                f"{candidate.headline}. Vị trí phù hợp: "
-                f"{', '.join(candidate.target_roles)}; cấp độ "
-                f"{candidate.seniority.value}, {experience}. Truy vấn tìm việc: "
-                f"{'; '.join(candidate.search_queries)}."
-            ),
-            status=ReportStatus.OK,
-            reply_to=order.seq if order else None,
-            data={
-                "source": candidate.source,
-                "target_roles": candidate.target_roles,
-                "seniority": candidate.seniority.value,
-                "search_queries": candidate.search_queries,
-                "core_skills": candidate.core_skills,
-            },
-        )
-        return {
-            **outbox.update(),
-            "candidate_profile": candidate,
-            "completed_steps": mark_done(
-                state.get("completed_steps"), PipelineAgent.CANDIDATE_PROFILER
-            ),
-        }
+            completed = mark_done(state.get("completed_steps"), PipelineAgent.CV)
+        return {**update, **outbox.update(), "completed_steps": completed}
 
     # ------------------------------------------------------------------
     # Job Search Agent
@@ -555,12 +791,26 @@ class RecommendationNodes:
     async def search_jobs(self, state: RecommendationState) -> dict[str, Any]:
         cv_profile = state.get("cv_profile")
         candidate = state.get("candidate_profile") or (
-            CandidateProfilerAgent.rule_profile(cv_profile) if cv_profile else None
+            CandidateProfiler.rule_profile(cv_profile) if cv_profile else None
         )
         analysis = state.get("analysis")
         outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.JOB_SEARCH)
-        feedback = _feedback(order)
+        order, feedback = work_order(outbox.messages, PipelineAgent.JOB_SEARCH)
+        # The user's objection to the jobs shown holds for every search of
+        # this run, not only the first one (a Reviewer's retry included).
+        critique = latest_message(
+            outbox.messages,
+            receiver=PipelineAgent.JOB_SEARCH,
+            kinds=(MessageKind.CRITIQUE,),
+        )
+        earlier_response = next(
+            (
+                item
+                for item in state.get("critique_responses") or []
+                if item.agent == PipelineAgent.JOB_SEARCH
+            ),
+            None,
+        )
 
         rounds = list(state.get("search_rounds") or [])
         found_before = list(state.get("found_jobs") or [])
@@ -571,9 +821,19 @@ class RecommendationNodes:
         seen_ids = {item.job.job_id for item in previous}
         if feedback:
             seen_ids |= {item.job.job_id for item in state.get("parsed_jobs") or []}
+        if critique:
+            # The user disputed the jobs shown: do not show them again.
+            seen_ids |= {job.job_id for job in state.get("previous_jobs") or []}
         round_number = len(rounds) + 1
         query = self._choose_query(
-            candidate, analysis, rounds, feedback, state.get("request") or ""
+            candidate,
+            analysis,
+            rounds,
+            feedback,
+            state.get("request") or "",
+            # The user said what kind of job they want: the CV's own roles
+            # are not a fallback query.
+            use_profile=critique is None,
         )
         request = JobSearchRequest(
             query=query,
@@ -582,19 +842,32 @@ class RecommendationNodes:
             page_size=self._search_page_size,
         )
         context = build_job_search_context(cv_profile) if cv_profile else None
+        note = "\n".join(
+            part
+            for part in (
+                feedback.content if feedback else None,
+                f"Người dùng phản biện kết quả trước: {critique.content}"
+                if critique
+                else None,
+            )
+            if part
+        ) or None
 
         attempts = 1
+        decisions: list[dict[str, Any]] = []
         error: str | None = None
         result: JobSearchResult | None = None
         try:
             if self._job_search_agent is not None:
                 outcome = await self._job_search_agent.run(
-                    request,
-                    context=context,
-                    feedback=feedback.content if feedback else None,
+                    request, context=context, feedback=note
                 )
                 result = outcome.result
                 attempts = max(1, len(outcome.trace.attempts))
+                decisions = [
+                    {"attempt": item.attempt, "query": item.query, "total": item.total}
+                    for item in outcome.trace.attempts
+                ]
             else:
                 result = await self._job_search_service.search(request, context=context)
         except asyncio.CancelledError:
@@ -627,9 +900,25 @@ class RecommendationNodes:
                 returned=len(hits),
                 new_jobs=len(new_jobs),
                 attempts=attempts,
-                feedback=feedback.content if feedback else None,
+                feedback=note,
             )
         )
+
+        # JD Parser tool: requirement lists of the jobs not parsed yet.
+        if feedback:
+            parsed = list(state.get("parsed_jobs") or [])
+        else:
+            kept = {item.job.job_id for item in named}
+            parsed = [
+                item for item in state.get("parsed_jobs") or [] if item.job.job_id in kept
+            ]
+        done = {item.job.job_id for item in parsed}
+        new_parsed = self._jd_parser.parse_many(
+            [item for item in found if item.job.job_id not in done]
+        )
+        parsed.extend(new_parsed)
+        searched = [item for item in parsed if item.job.origin == "search"]
+        usable = sum(item.quality.is_sufficient for item in searched)
 
         if error is not None:
             content = f"Tìm kiếm với truy vấn '{query}' bị lỗi ({error})."
@@ -638,9 +927,15 @@ class RecommendationNodes:
             content = (
                 f"Vòng tìm kiếm {round_number}, truy vấn '{query}': "
                 f"{len(hits)} việc, {len(new_jobs)} việc mới"
-                + (f" sau {attempts} lần tìm." if attempts > 1 else ".")
+                + (f" sau {attempts} lần tìm" if attempts > 1 else "")
+                + f". {usable}/{len(searched)} JD đủ dữ liệu để so khớp."
             )
-            status = ReportStatus.OK if new_jobs else ReportStatus.NO_RESULTS
+            if not new_jobs:
+                status = ReportStatus.NO_RESULTS
+            elif usable < self._min_usable_jds:
+                status = ReportStatus.LOW_QUALITY
+            else:
+                status = ReportStatus.OK
         outbox.post(
             sender=PipelineAgent.JOB_SEARCH,
             receiver=PipelineAgent.ORCHESTRATOR,
@@ -654,7 +949,10 @@ class RecommendationNodes:
                 "returned": len(hits),
                 "new_jobs": len(new_jobs),
                 "attempts": attempts,
+                "usable": usable,
+                "requested_by": feedback.sender.value if feedback else None,
                 "titles": [item.job.title for item in new_jobs[:5]],
+                "decisions": decisions,
             },
         )
 
@@ -662,23 +960,58 @@ class RecommendationNodes:
             **outbox.update(),
             "search_rounds": rounds,
             "found_jobs": found,
+            "parsed_jobs": parsed,
             "completed_steps": mark_done(
                 state.get("completed_steps"), PipelineAgent.JOB_SEARCH
             ),
         }
         if not feedback:
             kept = {item.job.job_id for item in named}
-            update["parsed_jobs"] = [
-                item
-                for item in state.get("parsed_jobs") or []
-                if item.job.job_id in kept
-            ]
             update["match_outcomes"] = [
                 item
                 for item in state.get("match_outcomes") or []
                 if item.job_id in kept
             ]
+        # Answer the critique; answer again when a later round of this run
+        # finds the jobs the first one could not.
+        if critique is not None and (
+            earlier_response is None
+            or (earlier_response.verdict != CritiqueVerdict.ACCEPTED and new_jobs)
+        ):
+            response = self._search_critique_response(critique, new_jobs, query)
+            self._post_critique_answer(outbox, critique, response)
+            update["messages"] = outbox.messages
+            update["critique_responses"] = with_response(
+                state.get("critique_responses"), response
+            )
         return update
+
+    @staticmethod
+    def _search_critique_response(
+        critique: PipelineMessage, new_jobs: Sequence[FoundJob], query: str
+    ) -> CritiqueResponse:
+        if new_jobs:
+            titles = ", ".join(dict.fromkeys(item.job.title for item in new_jobs[:3]))
+            return CritiqueResponse(
+                agent=PipelineAgent.JOB_SEARCH,
+                aspect=CritiqueAspect.JOB_PREFERENCE,
+                verdict=CritiqueVerdict.ACCEPTED,
+                reply=(
+                    f"Mình đã tìm lại theo ý bạn (truy vấn '{query}') và có "
+                    f"{len(new_jobs)} việc mới, ví dụ: {titles}."
+                )[:1_000],
+                evidence=[item.job.title for item in new_jobs[:3]],
+            )
+        return CritiqueResponse(
+            agent=PipelineAgent.JOB_SEARCH,
+            aspect=CritiqueAspect.JOB_PREFERENCE,
+            verdict=CritiqueVerdict.PARTIAL,
+            reply=(
+                f"Mình đồng ý tìm lại theo ý bạn (truy vấn '{query}') nhưng kho "
+                "việc làm hiện chưa có tin mới phù hợp hơn; bạn thử nới điều kiện "
+                "(địa điểm, hình thức làm việc) nhé."
+            )[:1_000],
+        )
 
     @staticmethod
     def _choose_query(
@@ -687,6 +1020,8 @@ class RecommendationNodes:
         rounds: Sequence[SearchRound],
         feedback: PipelineMessage | None,
         request: str,
+        *,
+        use_profile: bool = True,
     ) -> str:
         location = analysis.location if analysis else None
 
@@ -704,7 +1039,9 @@ class RecommendationNodes:
             elif analysis.target_role:
                 asked.append(analysis.target_role)
         profile_queries = (
-            [*candidate.search_queries, *candidate.target_roles] if candidate else []
+            [*candidate.search_queries, *candidate.target_roles]
+            if candidate and (use_profile or not asked)
+            else []
         )
         options = [*asked, *profile_queries] or [request[:200] or "việc làm"]
 
@@ -720,89 +1057,39 @@ class RecommendationNodes:
         return with_location(options[-1])
 
     # ------------------------------------------------------------------
-    # JD Parser Agent
-    # ------------------------------------------------------------------
-    async def parse_job_descriptions(
-        self, state: RecommendationState
-    ) -> dict[str, Any]:
-        outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.JD_PARSER)
-        parsed = list(state.get("parsed_jobs") or [])
-        done = {item.job.job_id for item in parsed}
-        new = [
-            item
-            for item in state.get("found_jobs") or []
-            if item.job.job_id not in done
-        ]
-
-        new_parsed = self._jd_parser.parse_many(new)
-        parsed.extend(new_parsed)
-        usable = sum(item.quality.is_sufficient for item in parsed)
-        new_usable = sum(item.quality.is_sufficient for item in new_parsed)
-        insufficient = [item for item in new_parsed if not item.quality.is_sufficient]
-        searched = [item for item in parsed if item.job.origin == "search"]
-
-        content = (
-            f"Phân tích {len(new_parsed)} JD mới: {new_usable} đủ dữ liệu, "
-            f"{len(insufficient)} thiếu dữ liệu. Tổng cộng {usable}/{len(parsed)} JD "
-            "dùng được để so khớp."
-        )
-        enough = (
-            not searched
-            or sum(item.quality.is_sufficient for item in searched)
-            >= self._min_usable_jds
-        )
-        outbox.post(
-            sender=PipelineAgent.JD_PARSER,
-            receiver=PipelineAgent.ORCHESTRATOR,
-            kind=MessageKind.RESULT,
-            content=content,
-            status=(
-                ReportStatus.NO_RESULTS
-                if not parsed
-                else ReportStatus.OK
-                if enough
-                else ReportStatus.LOW_QUALITY
-            ),
-            reply_to=order.seq if order else None,
-            data={
-                "parsed": len(new_parsed),
-                "usable": usable,
-                "total": len(parsed),
-                "requirements": sum(len(item.requirements) for item in new_parsed),
-                "insufficient": [
-                    {"title": item.job.title, "issues": item.quality.issues}
-                    for item in insufficient[:5]
-                ],
-            },
-        )
-        return {
-            **outbox.update(),
-            "parsed_jobs": parsed,
-            "completed_steps": mark_done(
-                state.get("completed_steps"), PipelineAgent.JD_PARSER
-            ),
-        }
-
-    # ------------------------------------------------------------------
     # Matching Agent
     # ------------------------------------------------------------------
     async def match_jobs(self, state: RecommendationState) -> dict[str, Any]:
         cv_profile = _ensure_cv_profile(state)
         outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.MATCHING)
-        feedback = _feedback(order)
+        order, feedback = work_order(outbox.messages, PipelineAgent.MATCHING)
+        critique = open_critique(outbox.messages, PipelineAgent.MATCHING)
+        analysis = state.get("analysis")
+        plan = list(state.get("plan") or [])
 
+        # JD Parser tool for the jobs the user named (found jobs are parsed
+        # by the Job Search Agent).
+        parsed_list = list(state.get("parsed_jobs") or [])
+        done = {item.job.job_id for item in parsed_list}
+        parsed_list.extend(
+            self._jd_parser.parse_many(
+                [
+                    item
+                    for item in state.get("found_jobs") or []
+                    if item.job.job_id not in done
+                ]
+            )
+        )
+        parsed = {item.job.job_id: item for item in parsed_list}
         outcomes = {item.job_id: item for item in state.get("match_outcomes") or []}
-        parsed = {item.job.job_id: item for item in state.get("parsed_jobs") or []}
 
-        if feedback is not None:
-            targets = [
-                parsed[job_id]
-                for job_id in dict.fromkeys(feedback.data.get("job_ids") or [])
-                if job_id in parsed
-            ]
-            note = feedback.content
+        reviewer_ids = (
+            [job_id for job_id in feedback.data.get("job_ids") or [] if job_id in parsed]
+            if feedback is not None
+            else []
+        )
+        if reviewer_ids:
+            targets = [parsed[job_id] for job_id in dict.fromkeys(reviewer_ids)]
         else:
             pending = [
                 item for item in parsed.values() if item.job.job_id not in outcomes
@@ -816,21 +1103,52 @@ class RecommendationNodes:
                 if item.job.origin == "search" and item.quality.is_sufficient
             ]
             targets = [*named, *searched[: self._max_matches]]
-            note = None
 
-        results = await self._run_matches(cv_profile, targets, feedback=note)
-        for outcome in results:
-            previous = outcomes.get(outcome.job_id)
-            if previous is not None and feedback is not None:
-                outcome = outcome.model_copy(update={"attempt": previous.attempt + 1})
-            outcomes[outcome.job_id] = outcome
+        previous_result = state.get("previous_result")
+        previous_scores = (
+            {
+                job.job_id: job.overall_score
+                for job in previous_result.recommended_jobs
+                if job.job_id in parsed
+            }
+            if critique is not None and previous_result is not None
+            else {}
+        )
+        candidate = state.get("candidate_profile")
+        rounds = list(state.get("search_rounds") or [])
+        request_counts = state.get("request_counts") or {}
+        search_key = f"{PipelineAgent.MATCHING.value}>{PipelineAgent.JOB_SEARCH.value}"
+        box = {"profile": cv_profile}
+        ctx = MatchingContext(
+            cv_profile=cv_profile,
+            parsed_jobs=list(parsed.values()),
+            outcomes=outcomes,
+            targets=targets,
+            feedback=feedback.content if feedback else None,
+            critique=critique.content if critique else None,
+            claimed_skills=(critique.data.get("claimed_skills") or []) if critique else [],
+            previous_scores=previous_scores,
+            can_request_search=(
+                PipelineAgent.JOB_SEARCH in plan
+                and request_counts.get(search_key, 0)
+                < self._orchestrator.max_peer_requests
+            ),
+            search_queries=(
+                [*candidate.search_queries, *candidate.target_roles] if candidate else []
+            ),
+            used_queries=[item.query for item in rounds],
+            request=analysis.summary if analysis else "",
+        )
+        run = await self._matching_agent.run(
+            ctx,
+            ask_cv=self._cv_consultant(state, outbox, PipelineAgent.MATCHING, box),
+        )
 
-        succeeded = [
-            item for item in results if item.status == MatchOutcomeStatus.SUCCESS
-        ]
-        failed = len(results) - len(succeeded)
+        scored = run.scored
+        succeeded = [item for item in scored if item.status == MatchOutcomeStatus.SUCCESS]
+        failed = len(scored) - len(succeeded)
         best = max(
-            (item for item in outcomes.values() if item.match is not None),
+            (item for item in run.outcomes.values() if item.match is not None),
             key=lambda item: item.match.overall_score,  # type: ignore[union-attr]
             default=None,
         )
@@ -838,17 +1156,26 @@ class RecommendationNodes:
         if best is not None and best.match is not None and best.job_id in parsed:
             job = parsed[best.job_id].job
             where = f" tại {job.company}" if job.company else ""
-            score = best.match.overall_score
-            best_text = f" Phù hợp nhất: {job.title}{where} ({score:.0f}/100)."
+            best_text = f" Phù hợp nhất: {job.title}{where} ({best.match.overall_score:.0f}/100)."
         prefix = (
-            "So khớp lại theo phản hồi của Reviewer: " if feedback is not None else ""
+            f"So khớp lại theo phản hồi của {feedback.sender.value}: "
+            if feedback is not None
+            else ""
         )
         content = (
-            f"{prefix}{len(results)} việc được so khớp, {len(succeeded)} thành công, "
+            f"{prefix}{len(scored)} việc được so khớp, {len(succeeded)} thành công, "
             f"{failed} lỗi.{best_text}"
-            if results
+            if scored
             else "Không có JD đủ dữ liệu để so khớp."
         )
+        if run.verifications:
+            confirmed = sum(item.found for item in run.verifications)
+            content += (
+                f" Đã hỏi CV Agent {len(run.verifications)} lần, "
+                f"{confirmed} yêu cầu có bằng chứng trong CV."
+            )
+        if run.search_request is not None:
+            content += f" Đề nghị Job Search tìm lại: '{run.search_request.query}'."
         outbox.post(
             sender=PipelineAgent.MATCHING,
             receiver=PipelineAgent.ORCHESTRATOR,
@@ -856,11 +1183,11 @@ class RecommendationNodes:
             content=content,
             status=(
                 ReportStatus.NO_RESULTS
-                if not results
+                if not scored
+                else ReportStatus.LOW_QUALITY
+                if run.search_request is not None or (failed and succeeded)
                 else ReportStatus.OK
                 if not failed
-                else ReportStatus.LOW_QUALITY
-                if succeeded
                 else ReportStatus.FAILED
             ),
             reply_to=order.seq if order else None,
@@ -872,153 +1199,55 @@ class RecommendationNodes:
                         "title": parsed[item.job_id].job.title,
                         "score": round(item.match.overall_score, 1),
                     }
-                    for item in succeeded
+                    for item in run.outcomes.values()
                     if item.match is not None and item.job_id in parsed
+                ][:10],
+                "verifications": [
+                    {
+                        "requirement": item.requirement,
+                        "found": item.found,
+                        "score_before": item.score_before,
+                        "score_after": item.score_after,
+                    }
+                    for item in run.verifications
                 ],
+                "decisions": run.outcome.trace() if run.outcome else [],
             },
         )
-        return {
-            **outbox.update(),
-            "match_outcomes": list(outcomes.values()),
+        if run.search_request is not None:
+            outbox.post(
+                sender=PipelineAgent.MATCHING,
+                receiver=PipelineAgent.JOB_SEARCH,
+                kind=MessageKind.FEEDBACK,
+                content=run.search_request.reason,
+                status=ReportStatus.LOW_QUALITY,
+                data={"search_query": run.search_request.query},
+            )
+
+        update: dict[str, Any] = {
+            "match_outcomes": list(run.outcomes.values()),
+            "parsed_jobs": list(parsed.values()),
             "completed_steps": mark_done(
                 state.get("completed_steps"), PipelineAgent.MATCHING
             ),
         }
-
-    async def _run_matches(
-        self,
-        cv_profile: CVProfile,
-        targets: Sequence[ParsedJob],
-        *,
-        feedback: str | None,
-    ) -> list[JobMatchOutcome]:
-        if not targets:
-            return []
-
-        async def match_one(parsed: ParsedJob) -> JobMatchingResult:
-            matching_input = JobMatchingInput(
-                cv_profile=cv_profile, job=parsed.job.to_match_target()
+        if box["profile"] is not cv_profile:
+            update["cv_profile"] = box["profile"]
+            update["cv_completeness"] = assess_completeness(box["profile"])
+        if critique is not None and run.critique is not None:
+            self._post_critique_answer(outbox, critique, run.critique)
+            update["critique_responses"] = with_response(
+                state.get("critique_responses"), run.critique
             )
-            if feedback:
-                return await self._matching_service.match(  # type: ignore[call-arg]
-                    matching_input, feedback=feedback
-                )
-            return await self._matching_service.match(matching_input)
-
-        tasks = {asyncio.create_task(match_one(item)): item for item in targets}
-        done, pending = await asyncio.wait(
-            tasks, timeout=self._matching_timeout_seconds
-        )
-        outcomes: list[JobMatchOutcome] = []
-        for task, parsed in tasks.items():
-            job_id = parsed.job.job_id
-            if task in pending:
-                task.cancel()
-                outcomes.append(
-                    JobMatchOutcome(
-                        job_id=job_id,
-                        status=MatchOutcomeStatus.SKIPPED,
-                        error_code="MATCHING_TIMEOUT",
-                        reviewer_feedback=feedback,
-                    )
-                )
-                continue
-            try:
-                result = task.result()
-            except Exception as exc:
-                logger.warning(
-                    "A job could not be matched",
-                    extra={"error_type": type(exc).__name__},
-                )
-                outcomes.append(
-                    JobMatchOutcome(
-                        job_id=job_id,
-                        status=MatchOutcomeStatus.FAILED,
-                        error_code=_error_code(exc),
-                        reviewer_feedback=feedback,
-                    )
-                )
-                continue
-            outcomes.append(
-                JobMatchOutcome(
-                    job_id=job_id,
-                    status=MatchOutcomeStatus.SUCCESS,
-                    match=result,
-                    reviewer_feedback=feedback,
-                )
-            )
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        return outcomes
-
-    # ------------------------------------------------------------------
-    # CV Analyst Agent
-    # ------------------------------------------------------------------
-    async def analyze_cv(self, state: RecommendationState) -> dict[str, Any]:
-        cv_profile = _ensure_cv_profile(state)
-        outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.CV_ANALYST)
-        errors = dict(state.get("agent_errors") or {})
-        review: CVAnalysisResult | None = None
-
-        if self._cv_analyzer is None:
-            errors[PipelineAgent.CV_ANALYST.value] = "NOT_CONFIGURED"
-        else:
-            try:
-                review = await self._cv_analyzer.analyze(
-                    CVAnalysisInput(
-                        cv_profile=cv_profile,
-                        user_request=self._request_text(state, "Nhận xét CV của tôi."),
-                    )
-                )
-                errors.pop(PipelineAgent.CV_ANALYST.value, None)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                errors[PipelineAgent.CV_ANALYST.value] = _error_code(exc)
-                logger.warning(
-                    "CV analysis failed in the assistant workflow",
-                    extra={"error_type": type(exc).__name__},
-                )
-
-        if review is not None:
-            content = (
-                f"CV đạt {review.overall_score:.0f}/100 "
-                f"({review.quality_level.value}): {len(review.strengths)} điểm mạnh, "
-                f"{len(review.weaknesses)} điểm yếu, "
-                f"{len(review.improvements)} đề xuất chỉnh sửa."
-            )
-            status = ReportStatus.OK
-        else:
-            content = "Không đánh giá được CV lần này."
-            status = ReportStatus.FAILED
-        outbox.post(
-            sender=PipelineAgent.CV_ANALYST,
-            receiver=PipelineAgent.ORCHESTRATOR,
-            kind=MessageKind.RESULT,
-            content=content,
-            status=status,
-            reply_to=order.seq if order else None,
-            data={
-                "overall_score": review.overall_score if review else None,
-                "error": errors.get(PipelineAgent.CV_ANALYST.value),
-            },
-        )
-        return {
-            **outbox.update(),
-            "cv_review": review,
-            "agent_errors": errors,
-            "completed_steps": mark_done(
-                state.get("completed_steps"), PipelineAgent.CV_ANALYST
-            ),
-        }
+        return {**update, **outbox.update()}
 
     # ------------------------------------------------------------------
     # Career Advisor Agent
     # ------------------------------------------------------------------
     async def advise_career(self, state: RecommendationState) -> dict[str, Any]:
         outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.CAREER_ADVISOR)
+        order, _feedback = work_order(outbox.messages, PipelineAgent.CAREER_ADVISOR)
+        critique = open_critique(outbox.messages, PipelineAgent.CAREER_ADVISOR)
         errors = dict(state.get("agent_errors") or {})
         analysis = state.get("analysis")
         matches = sorted(
@@ -1030,46 +1259,77 @@ class RecommendationNodes:
             key=lambda match: match.overall_score,
             reverse=True,
         )
-        notes = market_notes(
-            state.get("parsed_jobs") or [],
-            analysis.target_role if analysis else None,
-        )
-        plan: CareerAdviceResult | None = None
+        role = analysis.target_role if analysis else None
+        notes, top_skills = market_summary(state.get("parsed_jobs") or [], role)
+        previous_result = state.get("previous_result")
+        previous_plan = previous_result.career_plan if previous_result else None
+        candidate = state.get("candidate_profile")
+        update: dict[str, Any] = {}
 
         if self._career_advisor is None:
             errors[PipelineAgent.CAREER_ADVISOR.value] = "NOT_CONFIGURED"
+            content = "Career Advisor chưa được cấu hình."
+            status = ReportStatus.FAILED
+            plan = None
+            demand: list[SkillDemand] = []
+            outlooks: list[MarketOutlook] = []
+            decisions: list[dict[str, str]] = []
         else:
-            try:
-                plan = await self._career_advisor.advise(
-                    CareerAdviceInput(
-                        user_request=self._request_text(
-                            state, "Tôi nên học gì để phát triển sự nghiệp?"
-                        ),
-                        cv_profile=state.get("cv_profile"),
-                        matching_results=matches[:3],
-                        agent_notes=notes[:10],
+            run = await self._career_advisor.run(
+                CareerContext(
+                    request=self._request_text(
+                        state, "Tôi nên học gì để phát triển sự nghiệp?"
+                    ),
+                    cv_profile=state.get("cv_profile"),
+                    matches=matches[:3],
+                    market_notes=notes,
+                    market_skills=top_skills,
+                    role=role,
+                    critique=critique.content if critique else None,
+                    claimed_skills=(
+                        (critique.data.get("claimed_skills") or []) if critique else []
+                    ),
+                    previous_priorities=(
+                        previous_plan.top_priority_skills if previous_plan else []
+                    ),
+                    candidate_roles=candidate.target_roles if candidate else [],
+                ),
+                ask_demand=self._demand_consultant(
+                    outbox, analysis.location if analysis else None
+                ),
+            )
+            plan, demand, outlooks = run.plan, run.demand, run.outlooks
+            decisions = run.outcome.trace() if run.outcome else []
+            if run.error:
+                errors[PipelineAgent.CAREER_ADVISOR.value] = run.error
+            else:
+                errors.pop(PipelineAgent.CAREER_ADVISOR.value, None)
+            if plan is not None:
+                content = (
+                    f"Lộ trình {len(plan.roadmap)} giai đoạn, "
+                    f"{len(plan.skill_gaps)} kỹ năng cần bổ sung, "
+                    f"{len(plan.recommended_roles)} vị trí gợi ý."
+                    + (f" Ưu tiên: {', '.join(run.priority)}." if run.priority else "")
+                    + (
+                        " Số liệu thị trường: "
+                        + ", ".join(
+                            f"{item.role} ({item.jobs} tin)" for item in outlooks
+                        )
+                        + "."
+                        if outlooks
+                        else ""
                     )
                 )
-                errors.pop(PipelineAgent.CAREER_ADVISOR.value, None)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                errors[PipelineAgent.CAREER_ADVISOR.value] = _error_code(exc)
-                logger.warning(
-                    "Career advice failed in the assistant workflow",
-                    extra={"error_type": type(exc).__name__},
+                status = ReportStatus.OK
+            else:
+                content = "Không lập được lộ trình nghề nghiệp lần này."
+                status = ReportStatus.FAILED
+            if critique is not None and run.critique is not None:
+                self._post_critique_answer(outbox, critique, run.critique)
+                update["critique_responses"] = with_response(
+                    state.get("critique_responses"), run.critique
                 )
 
-        if plan is not None:
-            content = (
-                f"Lộ trình {len(plan.roadmap)} giai đoạn, "
-                f"{len(plan.skill_gaps)} kỹ năng "
-                f"cần bổ sung, {len(plan.recommended_roles)} vị trí gợi ý."
-            )
-            status = ReportStatus.OK
-        else:
-            content = "Không lập được lộ trình nghề nghiệp lần này."
-            status = ReportStatus.FAILED
         outbox.post(
             sender=PipelineAgent.CAREER_ADVISOR,
             receiver=PipelineAgent.ORCHESTRATOR,
@@ -1080,12 +1340,20 @@ class RecommendationNodes:
             data={
                 "matches_used": len(matches[:3]),
                 "market_notes": notes,
+                "market_demand": [item.model_dump(mode="json") for item in demand],
+                "market_outlook": [
+                    item.model_dump(mode="json") for item in outlooks
+                ],
                 "error": errors.get(PipelineAgent.CAREER_ADVISOR.value),
+                "decisions": decisions,
             },
         )
         return {
+            **update,
             **outbox.update(),
             "career_plan": plan,
+            "market_demand": demand,
+            "market_outlook": outlooks,
             "agent_errors": errors,
             "completed_steps": mark_done(
                 state.get("completed_steps"), PipelineAgent.CAREER_ADVISOR
@@ -1098,51 +1366,55 @@ class RecommendationNodes:
     async def write_cover_letter(self, state: RecommendationState) -> dict[str, Any]:
         cv_profile = _ensure_cv_profile(state)
         outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.COVER_LETTER_WRITER)
-        feedback = _feedback(order)
+        order, feedback = work_order(outbox.messages, PipelineAgent.COVER_LETTER_WRITER)
+        critique = open_critique(outbox.messages, PipelineAgent.COVER_LETTER_WRITER)
         errors = dict(state.get("agent_errors") or {})
         targets = list(state.get("target_jobs") or [])
-        letter: CoverLetterResult | None = None
         job = targets[0] if targets else None
+        update: dict[str, Any] = {}
+        box = {"profile": cv_profile}
 
-        request = self._request_text(state, "Viết thư ứng tuyển cho công việc này.")
-        if feedback is not None:
-            request = (
-                f"{request}\n\nYêu cầu chỉnh sửa từ Reviewer: {feedback.content}"
-            )[:2_000]
-
-        if job is None:
-            errors[PipelineAgent.COVER_LETTER_WRITER.value] = "NO_TARGET_JOB"
-        elif self._cover_letter_writer is None:
-            errors[PipelineAgent.COVER_LETTER_WRITER.value] = "NOT_CONFIGURED"
+        if self._cover_letter_writer is None:
+            letter = None
+            error: str | None = "NOT_CONFIGURED"
+            run = None
         else:
-            try:
-                letter = await self._cover_letter_writer.generate(
-                    CoverLetterInput(
-                        user_request=request[:2_000],
-                        cv_profile=cv_profile,
-                        job=job.to_match_target(),
-                    )
-                )
-                errors.pop(PipelineAgent.COVER_LETTER_WRITER.value, None)
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                errors[PipelineAgent.COVER_LETTER_WRITER.value] = _error_code(exc)
-                logger.warning(
-                    "Cover letter failed in the assistant workflow",
-                    extra={"error_type": type(exc).__name__},
-                )
+            run = await self._cover_letter_writer.run(
+                LetterContext(
+                    cv_profile=cv_profile,
+                    job=job,
+                    request=self._request_text(
+                        state, "Viết thư ứng tuyển cho công việc này."
+                    ),
+                    feedback=feedback.content if feedback else None,
+                    critique=critique.content if critique else None,
+                    claimed_skills=(
+                        (critique.data.get("claimed_skills") or []) if critique else []
+                    ),
+                ),
+                ask_cv=self._cv_consultant(
+                    state, outbox, PipelineAgent.COVER_LETTER_WRITER, box
+                ),
+            )
+            letter, error = run.letter, run.error
+        if error:
+            errors[PipelineAgent.COVER_LETTER_WRITER.value] = error
+        else:
+            errors.pop(PipelineAgent.COVER_LETTER_WRITER.value, None)
 
         if letter is not None:
             content = (
                 f"Đã viết thư ứng tuyển cho {job.title if job else 'công việc'} "
                 f"({letter.word_count} từ)"
-                + (
-                    f"; còn {len(letter.grounding_warnings)} cảnh báo bám CV."
-                    if letter.grounding_warnings
-                    else "."
-                )
+            )
+            if run is not None and run.checks:
+                content += f", hỏi CV Agent {len(run.checks)} lần"
+            if run is not None and run.revisions:
+                content += f", viết lại {len(run.revisions)} lần"
+            content += (
+                f"; còn {len(letter.grounding_warnings)} cảnh báo bám CV."
+                if letter.grounding_warnings
+                else "."
             )
             status = (
                 ReportStatus.LOW_QUALITY
@@ -1162,12 +1434,28 @@ class RecommendationNodes:
             data={
                 "job": job.title if job else None,
                 "grounding_warnings": letter.grounding_warnings if letter else [],
+                "claims_checked": [
+                    {"claim": check.claim, "found": check.found}
+                    for check in (run.checks if run else [])
+                ],
+                "revisions": len(run.revisions) if run else 0,
                 "error": errors.get(PipelineAgent.COVER_LETTER_WRITER.value),
+                "decisions": run.outcome.trace() if run and run.outcome else [],
             },
         )
+        if box["profile"] is not cv_profile:
+            update["cv_profile"] = box["profile"]
+            update["cv_completeness"] = assess_completeness(box["profile"])
+        if critique is not None and run is not None and run.critique is not None:
+            self._post_critique_answer(outbox, critique, run.critique)
+            update["critique_responses"] = with_response(
+                state.get("critique_responses"), run.critique
+            )
         return {
+            **update,
             **outbox.update(),
             "cover_letter": letter,
+            "cover_letter_job": job,
             "agent_errors": errors,
             "completed_steps": mark_done(
                 state.get("completed_steps"), PipelineAgent.COVER_LETTER_WRITER
@@ -1188,7 +1476,7 @@ class RecommendationNodes:
     # ------------------------------------------------------------------
     async def review(self, state: RecommendationState) -> dict[str, Any]:
         outbox = PipelineOutbox(state)
-        order = _work_order(outbox.messages, PipelineAgent.REVIEWER)
+        order, _feedback = work_order(outbox.messages, PipelineAgent.REVIEWER)
         reviews = list(state.get("reviews") or [])
         counts = dict(state.get("revision_counts") or {})
         cv_profile = state.get("cv_profile")
@@ -1238,7 +1526,7 @@ class RecommendationNodes:
             return {
                 **outbox.update(),
                 "reviews": reviews,
-                "next_agent": PipelineAgent.FINAL_RECOMMENDATION,
+                "next_agent": PipelineAgent.ORCHESTRATOR,
                 "completed_steps": mark_done(
                     state.get("completed_steps"), PipelineAgent.REVIEWER
                 ),
@@ -1272,14 +1560,14 @@ class RecommendationNodes:
         }
 
     # ------------------------------------------------------------------
-    # Final Recommendation Agent
+    # Orchestrator: the answer (AnswerComposer tool)
     # ------------------------------------------------------------------
-    async def recommend(self, state: RecommendationState) -> dict[str, Any]:
+    async def compose_answer(self, state: RecommendationState) -> dict[str, Any]:
         outbox = PipelineOutbox(state)
         cv_profile = state.get("cv_profile")
         candidate = state.get("candidate_profile")
         if candidate is None and cv_profile is not None:
-            candidate = CandidateProfilerAgent.rule_profile(cv_profile)
+            candidate = CandidateProfiler.rule_profile(cv_profile)
         parsed = state.get("parsed_jobs") or []
         outcomes = state.get("match_outcomes") or []
         stats = RecommendationStats(
@@ -1296,7 +1584,7 @@ class RecommendationNodes:
                 item.status != MatchOutcomeStatus.SUCCESS for item in outcomes
             ),
         )
-        result = await self._final_agent.recommend(
+        result = await self._composer.recommend(
             request=state.get("request") or "",
             analysis=state.get("analysis"),
             history=state.get("history") or [],
@@ -1312,17 +1600,24 @@ class RecommendationNodes:
             cv_review=state.get("cv_review"),
             career_plan=state.get("career_plan"),
             cover_letter=state.get("cover_letter"),
+            cover_letter_job=state.get("cover_letter_job"),
+            market_demand=state.get("market_demand") or [],
+            market_outlook=state.get("market_outlook") or [],
+            critique_responses=state.get("critique_responses") or [],
+            exchanges=agent_exchanges(outbox.messages),
             agent_errors=state.get("agent_errors") or {},
         )
         outbox.post(
-            sender=PipelineAgent.FINAL_RECOMMENDATION,
+            sender=PipelineAgent.ORCHESTRATOR,
             receiver=PipelineAgent.USER,
             kind=MessageKind.FINAL,
             content=result.headline,
             status=ReportStatus.OK,
             data={
+                "reason": state.get("finish_reason"),
                 "recommended_jobs": len(result.recommended_jobs),
                 "job_listings": len(result.job_listings),
+                "critique_responses": len(result.critique_responses),
                 "generated_by": result.generated_by,
             },
         )

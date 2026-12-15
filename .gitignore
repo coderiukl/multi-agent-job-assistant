@@ -86,5 +86,7 @@ docs/
 # Excluded from repo
 images/
 backend/evals/
-backend/tests/
-frontend/tests/
+# These tests import from backend/evals/, which is not in the repo
+backend/tests/unit/test_local_evaluation_runner.py
+backend/tests/unit/test_retrieval_evaluators.py
+backend/tests/unit/test_search_agent_ablation.py

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from fastapi import UploadFile
 
-from app.agents import CVParserAgent
+from app.tools.cv_extractor import CVExtractor
 from app.repositories.cv import CVRepository
 from app.schemas.cv_profile import CVProfile
 from app.services.cv_ingestion import CVIngestionResult, CVIngestionService
@@ -26,7 +26,7 @@ class CVProcessingService:
         self,
         *,
         ingestion_service: CVIngestionService,
-        parser_agent: CVParserAgent,
+        parser_agent: CVExtractor,
         storage_service: StorageService,
         cv_repository: CVRepository,
     ) -> None:
@@ -79,7 +79,7 @@ class CVProcessingService:
     ) -> CVProfile:
         """Read a stored CV again and return a fresh profile without saving it.
 
-        Used by the CV Parser Agent when the Reviewer Agent finds the saved
+        Used by the CV Agent when the Reviewer Agent finds the saved
         profile incomplete: the caller decides whether the new profile is
         better before replacing the saved one.
         """

@@ -79,9 +79,9 @@ filters the engine applied):
 
 
 JOB_SEARCH_FEEDBACK_TEMPLATE = """
-Feedback from the Job Matching Agent about an earlier search in this turn
-(the query above was rewritten from it; the jobs it already evaluated are
-removed from what the user sees):
+Feedback on an earlier search (from the Matching Agent, the Reviewer Agent or
+the user disputing the jobs shown; the query above was rewritten from it, and
+jobs already shown are left out of the new results):
 {feedback}
 
 Judge the new results against this feedback as well as the user's request.

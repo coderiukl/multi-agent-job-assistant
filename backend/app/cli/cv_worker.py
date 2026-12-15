@@ -3,7 +3,7 @@ import socket
 from pathlib import Path
 from uuid import uuid4
 
-from app.agents import CVParserAgent
+from app.tools.cv_extractor import CVExtractor
 from app.core.config import get_settings
 from app.database import create_job_database_engine, create_job_session_factory
 from app.llm import LLMFactory
@@ -39,7 +39,7 @@ async def run_cv_worker(*, once: bool = False) -> None:
     )
     processing = CVProcessingService(
         ingestion_service=ingestion,
-        parser_agent=CVParserAgent(
+        parser_agent=CVExtractor(
             llm=LLMFactory.create_chat_model(settings),
             settings=settings,
         ),

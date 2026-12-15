@@ -13,33 +13,36 @@ from app.graphs.recommendation.routing import (
 )
 from app.graphs.recommendation.state import RecommendationState
 
-# A full plan is 21 node runs; each feedback round adds up to 17 more.
-RECURSION_LIMIT = 120
+# A full plan is about 12 node runs; each feedback round or agent request
+# adds up to 10 more. Agent-to-agent questions run inside a node.
+RECURSION_LIMIT = 150
 
 
 def build_recommendation_graph(nodes: RecommendationNodes) -> CompiledStateGraph:
     """Multi-agent job assistant workflow.
 
-    START -> orchestrator (analyse the request, plan) -> {cv_parser |
-    candidate_profiler | job_search | jd_parser | matching | cv_analyst |
-    career_advisor | cover_letter} -> orchestrator -> ... -> reviewer
-    reviewer -> final_recommendation -> END                     (quality ok)
-    reviewer -> cv_parser | job_search | matching | cover_letter (feedback)
-    orchestrator -> final_recommendation       (nothing to plan, or no budget)
+    START -> orchestrator (analyse the request, plan, decide) -> {cv_agent |
+    job_search | matching | career_advisor | cover_letter | reviewer}
+    worker -> orchestrator -> ...                      (every report)
+    reviewer -> cv_agent | job_search | matching | cover_letter  (feedback)
+    reviewer -> orchestrator                           (quality ok)
+    orchestrator -> compose_answer -> END              (finish)
+
+    Inside a worker node, agents consult each other directly (the Matching
+    Agent and the Cover Letter Writer ask the CV Agent, the Career Advisor
+    asks the Job Search Agent); those questions and answers are posted to
+    the shared message log as well.
     """
     graph = StateGraph(RecommendationState)
 
     graph.add_node(ORCHESTRATOR_NODE, nodes.orchestrate)
-    graph.add_node("cv_parser", nodes.parse_cv)
-    graph.add_node("candidate_profiler", nodes.profile_candidate)
+    graph.add_node("cv_agent", nodes.cv_agent)
     graph.add_node("job_search", nodes.search_jobs)
-    graph.add_node("jd_parser", nodes.parse_job_descriptions)
     graph.add_node("matching", nodes.match_jobs)
-    graph.add_node("cv_analyst", nodes.analyze_cv)
     graph.add_node("career_advisor", nodes.advise_career)
     graph.add_node("cover_letter", nodes.write_cover_letter)
     graph.add_node("reviewer", nodes.review)
-    graph.add_node(FINAL_NODE, nodes.recommend)
+    graph.add_node(FINAL_NODE, nodes.compose_answer)
 
     graph.add_edge(START, ORCHESTRATOR_NODE)
     graph.add_conditional_edges(

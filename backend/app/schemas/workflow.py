@@ -1,38 +1,9 @@
+"""How reliable a batch of job matches was (used by the career plan writer
+to calibrate its confidence)."""
+
 from enum import StrEnum
 
 from pydantic import BaseModel, Field, model_validator
-
-from app.schemas.job import NormalizedJob
-from app.schemas.job_matching import JobMatchingResult
-
-
-class WorkflowType(StrEnum):
-    SINGLE_AGENT = "single_agent"
-    JOB_DISCOVERY = "job_discovery"
-    JOB_RECOMMENDATION = "job_recommendation"
-    FULL_CAREER = "full_career"
-
-
-class WorkflowStep(StrEnum):
-    RESOLVE_CONTEXT = "resolve_context"
-    INTENT_ANALYSIS = "intent_analysis"
-    CV_ANALYSIS = "cv_analysis"
-    JOB_SEARCH = "job_search"
-    JOB_MATCHING = "job_matching"
-    CAREER_ADVICE = "career_advice"
-    COVER_LETTER = "cover_letter"
-    COMPLETED = "completed"
-
-
-class WorkflowJobMatch(BaseModel):
-    job: NormalizedJob
-    match: JobMatchingResult
-
-
-class WorkflowJobMatchStatus(StrEnum):
-    SUCCESS = "success"
-    FAILED = "failed"
-    SKIPPED = "skipped"
 
 
 class WorkflowExecutionStatus(StrEnum):
@@ -41,21 +12,6 @@ class WorkflowExecutionStatus(StrEnum):
     FAILED = "failed"
     # Nothing to match (e.g. the search returned no job): not an error.
     NO_RESULTS = "no_results"
-
-
-class WorkflowJobMatchOutcome(BaseModel):
-    job: NormalizedJob
-    status: WorkflowJobMatchStatus
-    match: JobMatchingResult | None = None
-    error_code: str | None = Field(default=None, max_length=100)
-
-    @model_validator(mode="after")
-    def validate_outcome(self) -> "WorkflowJobMatchOutcome":
-        if self.status == WorkflowJobMatchStatus.SUCCESS and self.match is None:
-            raise ValueError("Successful matching outcomes require a match.")
-        if self.status != WorkflowJobMatchStatus.SUCCESS and self.match is not None:
-            raise ValueError("Failed or skipped outcomes cannot contain a match.")
-        return self
 
 
 class MatchingExecutionSummary(BaseModel):
@@ -84,10 +40,3 @@ class MatchingExecutionSummary(BaseModel):
         if self.status == WorkflowExecutionStatus.NO_RESULTS and self.total:
             raise ValueError("no_results requires an empty candidate list.")
         return self
-
-
-class WorkflowPlan(BaseModel):
-    workflow_type: WorkflowType = WorkflowType.SINGLE_AGENT
-    steps: list[WorkflowStep] = Field(default_factory=list)
-    current_step: WorkflowStep | None = None
-    completed_steps: list[WorkflowStep] = Field(default_factory=list)

@@ -1,21 +1,21 @@
 """Schemas of the multi-agent job assistant workflow.
 
 The user writes a message (and may attach a CV); the system answers it with
-one complete result. A team of agents produces the answer under an
-Orchestrator::
+one complete result. Seven agents produce the answer::
 
     User message (+ CV) -> Orchestrator: analyse the request, plan the agents
-        -> CV Parser -> Candidate Profiler -> Job Search -> JD Parser
-        -> Matching -> CV Analyst -> Career Advisor -> Cover Letter Writer
-        -> Reviewer                      (only the agents the request needs)
-    Reviewer: quality ok?  yes -> Final Recommendation (answer) -> user
-                           no  -> CV Parser           (the CV lacks information)
-                                  Job Search          (the JDs lack data)
-                                  Matching            (a match looks wrong)
-                                  Cover Letter Writer (the letter is not grounded)
+        -> CV Agent -> Job Search -> Matching -> Career Advisor
+        -> Cover Letter Writer -> Reviewer   (only the agents the request needs)
+    Reviewer: quality ok?  yes -> Orchestrator writes the answer -> user
+                           no  -> CV Agent / Job Search / Matching /
+                                  Cover Letter Writer, with feedback
 
-Every agent reports back to the Orchestrator. The agents talk through one
-shared message log (``PipelineMessage``), which is also the run's trace.
+Each agent decides its own next action with an LLM tool call (see
+``app.agents.base``). Besides reporting to the Orchestrator, agents ask each
+other questions while they work (``query`` / ``answer``), ask another agent
+to redo its work (``feedback``) and answer the user's objections to an
+earlier result (``critique``). All of it goes to one shared message log
+(``PipelineMessage``), which is also the run's trace.
 """
 
 import hashlib
@@ -53,27 +53,20 @@ class RecommendationSchema(BaseModel):
 # --------------------------------------------------------------------------
 class PipelineAgent(StrEnum):
     ORCHESTRATOR = "orchestrator_agent"
-    CV_PARSER = "cv_parser_agent"
-    CANDIDATE_PROFILER = "candidate_profiler_agent"
+    CV = "cv_agent"
     JOB_SEARCH = "job_search_agent"
-    JD_PARSER = "jd_parser_agent"
     MATCHING = "matching_agent"
-    CV_ANALYST = "cv_analyst_agent"
     CAREER_ADVISOR = "career_advisor_agent"
     COVER_LETTER_WRITER = "cover_letter_agent"
     REVIEWER = "reviewer_agent"
-    FINAL_RECOMMENDATION = "final_recommendation_agent"
     USER = "user"
 
 
-# The order the Orchestrator follows; a plan is a subset of these steps.
+# The order the Orchestrator follows by default; a plan is a subset of these.
 PIPELINE_STEPS: tuple[PipelineAgent, ...] = (
-    PipelineAgent.CV_PARSER,
-    PipelineAgent.CANDIDATE_PROFILER,
+    PipelineAgent.CV,
     PipelineAgent.JOB_SEARCH,
-    PipelineAgent.JD_PARSER,
     PipelineAgent.MATCHING,
-    PipelineAgent.CV_ANALYST,
     PipelineAgent.CAREER_ADVISOR,
     PipelineAgent.COVER_LETTER_WRITER,
     PipelineAgent.REVIEWER,
@@ -83,26 +76,19 @@ PIPELINE_STEPS: tuple[PipelineAgent, ...] = (
 WORKFLOW_AGENTS: tuple[PipelineAgent, ...] = (
     PipelineAgent.ORCHESTRATOR,
     *PIPELINE_STEPS,
-    PipelineAgent.FINAL_RECOMMENDATION,
 )
 
-# Outputs each step reads. When a step redoes its work, every step that
+# Outputs each step reads. A step can start once the planned steps it
+# depends on are done; when a step redoes its work, every step that
 # (directly or not) depends on it is out of date and runs again.
 STEP_DEPENDENCIES: dict[PipelineAgent, frozenset[PipelineAgent]] = {
-    PipelineAgent.CV_PARSER: frozenset(),
-    PipelineAgent.CANDIDATE_PROFILER: frozenset({PipelineAgent.CV_PARSER}),
-    PipelineAgent.JOB_SEARCH: frozenset({PipelineAgent.CANDIDATE_PROFILER}),
-    PipelineAgent.JD_PARSER: frozenset({PipelineAgent.JOB_SEARCH}),
-    PipelineAgent.MATCHING: frozenset(
-        {PipelineAgent.CV_PARSER, PipelineAgent.JD_PARSER}
-    ),
-    PipelineAgent.CV_ANALYST: frozenset({PipelineAgent.CV_PARSER}),
+    PipelineAgent.CV: frozenset(),
+    PipelineAgent.JOB_SEARCH: frozenset({PipelineAgent.CV}),
+    PipelineAgent.MATCHING: frozenset({PipelineAgent.CV, PipelineAgent.JOB_SEARCH}),
     PipelineAgent.CAREER_ADVISOR: frozenset(
-        {PipelineAgent.CANDIDATE_PROFILER, PipelineAgent.MATCHING}
+        {PipelineAgent.CV, PipelineAgent.JOB_SEARCH, PipelineAgent.MATCHING}
     ),
-    PipelineAgent.COVER_LETTER_WRITER: frozenset(
-        {PipelineAgent.CV_PARSER, PipelineAgent.JD_PARSER}
-    ),
+    PipelineAgent.COVER_LETTER_WRITER: frozenset({PipelineAgent.CV}),
     PipelineAgent.REVIEWER: frozenset(
         step for step in PIPELINE_STEPS if step != PipelineAgent.REVIEWER
     ),
@@ -125,7 +111,7 @@ def downstream_of(agent: PipelineAgent) -> set[PipelineAgent]:
 class ReviewTarget(StrEnum):
     """Agents the Reviewer can send work back to."""
 
-    CV_PARSER = PipelineAgent.CV_PARSER.value
+    CV = PipelineAgent.CV.value
     JOB_SEARCH = PipelineAgent.JOB_SEARCH.value
     MATCHING = PipelineAgent.MATCHING.value
     COVER_LETTER_WRITER = PipelineAgent.COVER_LETTER_WRITER.value
@@ -141,6 +127,8 @@ class UserGoal(StrEnum):
     REVIEW_CV = "review_cv"
     CAREER_PLAN = "career_plan"
     COVER_LETTER = "cover_letter"
+    # The user disputes an earlier answer of this conversation.
+    CRITIQUE = "critique"
     GENERAL = "general"
 
 
@@ -151,6 +139,7 @@ USER_GOAL_LABELS: dict[UserGoal, str] = {
     UserGoal.REVIEW_CV: "nhận xét và cải thiện CV",
     UserGoal.CAREER_PLAN: "lộ trình kỹ năng và nghề nghiệp",
     UserGoal.COVER_LETTER: "viết thư ứng tuyển",
+    UserGoal.CRITIQUE: "phản biện kết quả trước",
     UserGoal.GENERAL: "hỏi đáp",
 }
 
@@ -159,6 +148,46 @@ class MissingInput(StrEnum):
     CV = "cv"
     JOB_DESCRIPTION = "job_description"
     SEARCH_TOPIC = "search_topic"
+    # A critique when the conversation has no earlier answer to dispute.
+    PREVIOUS_RESULT = "previous_result"
+
+
+class CritiqueAspect(StrEnum):
+    """Which earlier result the user disputes."""
+
+    # A fit score or a missing requirement ("tôi có Docker mà").
+    JOB_FIT = "job_fit"
+    # The kind of jobs shown ("tôi chỉ muốn làm remote", "không phải Java").
+    JOB_PREFERENCE = "job_preference"
+    CV_REVIEW = "cv_review"
+    CAREER_PLAN = "career_plan"
+    COVER_LETTER = "cover_letter"
+
+
+# The agent that answers each kind of critique.
+CRITIQUE_OWNERS: dict[CritiqueAspect, PipelineAgent] = {
+    CritiqueAspect.JOB_FIT: PipelineAgent.MATCHING,
+    CritiqueAspect.JOB_PREFERENCE: PipelineAgent.JOB_SEARCH,
+    CritiqueAspect.CV_REVIEW: PipelineAgent.CV,
+    CritiqueAspect.CAREER_PLAN: PipelineAgent.CAREER_ADVISOR,
+    CritiqueAspect.COVER_LETTER: PipelineAgent.COVER_LETTER_WRITER,
+}
+
+
+class CritiqueVerdict(StrEnum):
+    ACCEPTED = "accepted"
+    PARTIAL = "partial"
+    REJECTED = "rejected"
+
+
+class CritiqueResponse(RecommendationSchema):
+    """How an agent answered the user's objection."""
+
+    agent: PipelineAgent
+    aspect: CritiqueAspect
+    verdict: CritiqueVerdict
+    reply: str = Field(min_length=1, max_length=1_000)
+    evidence: list[str] = Field(default_factory=list, max_length=6)
 
 
 class RequestAnalysisDraft(RecommendationSchema):
@@ -202,6 +231,30 @@ class RequestAnalysisDraft(RecommendationSchema):
         default=False,
         description="True when the message itself contains a job description.",
     )
+    critique_aspect: CritiqueAspect | None = Field(
+        default=None,
+        description=(
+            "critique goal only: which earlier result the user disputes "
+            "(job_fit, job_preference, cv_review, career_plan, cover_letter)."
+        ),
+    )
+    critique: str | None = Field(
+        default=None,
+        max_length=400,
+        description=(
+            "critique goal only: the user's objection in one Vietnamese "
+            "sentence, keeping every concrete claim (skill, project, "
+            "preference, what to change)."
+        ),
+    )
+    claimed_skills: list[str] = Field(
+        default_factory=list,
+        max_length=5,
+        description=(
+            "critique goal only: skills or tools the user says they have but "
+            "the earlier result counted as missing."
+        ),
+    )
 
 
 class RequestAnalysis(RequestAnalysisDraft):
@@ -223,7 +276,7 @@ class PipelineMessage(RecommendationSchema):
 
 
 # --------------------------------------------------------------------------
-# CV Parser Agent
+# CV Agent
 # --------------------------------------------------------------------------
 class CVSectionGap(StrEnum):
     SKILLS = "skills"
@@ -310,6 +363,20 @@ class CandidateProfile(CandidateProfileDraft):
     source: Literal["llm", "rules"] = "rules"
 
 
+class CVEvidenceAnswer(RecommendationSchema):
+    """The CV Agent's answer to another agent's question about the CV."""
+
+    found: bool
+    answer: str = Field(min_length=1, max_length=800)
+    # Verbatim CV excerpts ("projects[0].technologies: Docker Compose").
+    evidence: list[str] = Field(default_factory=list, max_length=6)
+    # The original file was read again to answer.
+    reread: bool = False
+    # A skill found in the CV text was added to the profile's skill list.
+    added_skill: str | None = None
+    source: DecisionSource = DecisionSource.POLICY
+
+
 # --------------------------------------------------------------------------
 # Job Search Agent
 # --------------------------------------------------------------------------
@@ -321,6 +388,69 @@ class SearchRound(RecommendationSchema):
     new_jobs: int = Field(ge=0)
     attempts: int = Field(default=1, ge=1)
     feedback: str | None = None
+
+
+class SkillDemand(RecommendationSchema):
+    """How many indexed job posts ask for a skill (Job Search's answer to
+    the Career Advisor)."""
+
+    skill: str
+    jobs: int = Field(ge=0)
+    query: str
+
+
+class LevelShare(RecommendationSchema):
+    """Open jobs of a role at one seniority level, and what they ask for."""
+
+    level: str
+    jobs: int = Field(ge=0)
+    # Of the role's jobs whose level is known.
+    share: float = Field(ge=0.0, le=1.0)
+    top_skills: list[str] = Field(default_factory=list, max_length=8)
+
+
+class SalaryBand(RecommendationSchema):
+    """Stated salaries of a role at one level, in one currency and pay
+    period (never converted). ``level`` is "all" for every level together."""
+
+    level: str
+    currency: str
+    period: str
+    jobs: int = Field(ge=0)
+    p25: float = Field(ge=0.0)
+    median: float = Field(ge=0.0)
+    p75: float = Field(ge=0.0)
+
+
+class MonthDemand(RecommendationSchema):
+    """Jobs of a role posted in a month, out of every job posted that month."""
+
+    month: str = Field(pattern=r"^\d{4}-\d{2}$")
+    jobs: int = Field(ge=0)
+    total: int = Field(ge=0)
+    share: float = Field(ge=0.0, le=1.0)
+
+
+TrendDirection = Literal["up", "down", "flat", "unknown"]
+
+
+class MarketOutlook(RecommendationSchema):
+    """What the job store says about one role: the Career Advisor's market
+    tools fill the parts the agent decided to check."""
+
+    role: str = Field(min_length=1, max_length=150)
+    # Title keywords the job posts were matched on.
+    terms: list[str] = Field(default_factory=list)
+    jobs: int = Field(default=0, ge=0)
+    unknown_level: int = Field(default=0, ge=0)
+    levels: list[LevelShare] = Field(default_factory=list)
+    salaries: list[SalaryBand] = Field(default_factory=list)
+    trend: list[MonthDemand] = Field(default_factory=list)
+    trend_direction: TrendDirection | None = None
+    # First and last month of the data the numbers come from (YYYY-MM).
+    window: list[str] = Field(default_factory=list, max_length=2)
+    checked: list[Literal["levels", "salary", "trend"]] = Field(default_factory=list)
+    caveats: list[str] = Field(default_factory=list, max_length=8)
 
 
 JobOrigin = Literal["search", "user", "previous"]
@@ -399,7 +529,7 @@ class FoundJob(RecommendationSchema):
 
 
 # --------------------------------------------------------------------------
-# JD Parser Agent
+# JD Parser (tool of the Job Search and Matching agents)
 # --------------------------------------------------------------------------
 class ParsedRequirement(RecommendationSchema):
     requirement_id: str
@@ -444,9 +574,12 @@ class JobMatchOutcome(RecommendationSchema):
     status: MatchOutcomeStatus
     match: JobMatchingResult | None = None
     error_code: str | None = Field(default=None, max_length=100)
-    # 2+ when the Reviewer sent the job back to be matched again.
+    # 2+ when the job was scored again (Reviewer feedback, new CV evidence).
     attempt: int = Field(default=1, ge=1)
     reviewer_feedback: str | None = None
+    # Score before the latest re-scoring, and the CV evidence that caused it.
+    previous_score: float | None = Field(default=None, ge=0.0, le=100.0)
+    verified_evidence: list[str] = Field(default_factory=list)
 
 
 # --------------------------------------------------------------------------
@@ -471,7 +604,7 @@ class ReviewDecision(RecommendationSchema):
 
 
 # --------------------------------------------------------------------------
-# Final Recommendation Agent
+# Answer composer (tool of the Orchestrator)
 # --------------------------------------------------------------------------
 class JobVerdict(StrEnum):
     APPLY_NOW = "apply_now"
@@ -551,6 +684,8 @@ class RecommendedJob(RecommendationSchema):
     missing_requirements: int = Field(default=0, ge=0)
     missing_mandatory: list[str] = Field(default_factory=list)
     match_attempts: int = Field(default=1, ge=1)
+    previous_score: float | None = None
+    verified_evidence: list[str] = Field(default_factory=list)
 
 
 class JobListing(RecommendationSchema):
@@ -611,6 +746,14 @@ class FinalRecommendation(RecommendationSchema):
     cv_review: CVAnalysisResult | None = None
     career_plan: CareerAdviceResult | None = None
     cover_letter: CoverLetterResult | None = None
+    # The job the cover letter was written for, so the user can ask to revise it.
+    cover_letter_job: JobPosting | None = None
+    # Job Search's answer to the Career Advisor: demand per skill.
+    market_demand: list[SkillDemand] = Field(default_factory=list)
+    # The Career Advisor's market tools: levels, salary and trend per role.
+    market_outlook: list[MarketOutlook] = Field(default_factory=list)
+    # How the agents answered the user's objection to the previous answer.
+    critique_responses: list[CritiqueResponse] = Field(default_factory=list)
     # The jobs shown (J1, J2... in order), kept so a later message can refer
     # to them ("viết thư cho việc thứ hai").
     job_postings: list[JobPosting] = Field(default_factory=list)

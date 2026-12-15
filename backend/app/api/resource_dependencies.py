@@ -4,11 +4,7 @@ from fastapi import Depends
 
 from app.api.auth_dependencies import CurrentUserDependency
 from app.core.config import get_settings
-from app.repositories.conversation_turn import ConversationTurnRepository
 from app.repositories.ownership import OwnershipRepository
-from app.services.authorized_conversation import (
-    AuthorizedConversationService,
-)
 from app.services.authorized_cv import (
     AuthorizedCVProcessingService,
 )
@@ -17,34 +13,13 @@ from app.services.cv_tasks import AuthorizedCVTaskService
 from app.services.recommendation import AuthorizedRecommendationService
 
 
-def get_authorized_conversation_service(
-    user: CurrentUserDependency,
-) -> AuthorizedConversationService:
-    from app.api.dependencies import (
-        get_conversation_graph,
-        get_job_session_factory,
-    )
-    from app.services.conversation import ConversationService
-
-    graph = get_conversation_graph()
-
-    return AuthorizedConversationService(
-        user_id=user.user_id,
-        service=ConversationService(graph=graph),
-        graph=graph,
-        ownership=OwnershipRepository(get_job_session_factory()),
-        turns=ConversationTurnRepository(get_job_session_factory()),
-    )
-
-
 def get_authorized_cv_processing_service(
     user: CurrentUserDependency,
 ) -> AuthorizedCVProcessingService:
     from app.api.dependencies import (
         get_chat_model,
-        get_conversation_memory,
         get_cv_ingestion_service,
-        get_cv_parser_agent,
+        get_cv_extractor,
         get_cv_processing_service,
         get_cv_repository,
         get_job_session_factory,
@@ -69,20 +44,17 @@ def get_authorized_cv_processing_service(
 
     processing = get_cv_processing_service(
         ingestion_service=ingestion,
-        parser_agent=get_cv_parser_agent(llm=get_chat_model()),
+        parser_agent=get_cv_extractor(llm=get_chat_model()),
         storage_service=storage,
         cv_repository=repository,
     )
 
     ownership = OwnershipRepository(get_job_session_factory())
-    turns = ConversationTurnRepository(get_job_session_factory())
     lifecycle = CVDataLifecycleService(
         user_id=user.user_id,
         ownership=ownership,
-        turns=turns,
         profiles=repository,
         storage=storage,
-        checkpointer=get_conversation_memory().checkpointer,
         recommendation_runs=get_recommendation_run_service(),
     )
 
@@ -136,11 +108,6 @@ def get_authorized_recommendation_service(
 AuthorizedRecommendationServiceDependency = Annotated[
     AuthorizedRecommendationService,
     Depends(get_authorized_recommendation_service),
-]
-
-AuthorizedConversationServiceDependency = Annotated[
-    AuthorizedConversationService,
-    Depends(get_authorized_conversation_service),
 ]
 
 AuthorizedCVProcessingServiceDependency = Annotated[

@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Mapping
 
-from app.agents.cv_analysis_agent import CVAnalysisAgent
+from app.tools.cv_quality import CVQualityAssessor
 from app.schemas.cv_analysis import (
     CVAnalysisAssessment,
     CVAnalysisDimension,
@@ -38,7 +38,7 @@ class CVAnalysisService:
     def __init__(
         self,
         *,
-        agent: CVAnalysisAgent,
+        agent: CVQualityAssessor,
         dimension_weights: Mapping[CVAnalysisDimension, float] | None = None,
     ) -> None:
         self._agent = agent

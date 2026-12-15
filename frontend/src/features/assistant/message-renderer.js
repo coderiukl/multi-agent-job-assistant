@@ -3,6 +3,8 @@ import { icon } from "../../shared/icons.js";
 import { getScoreTone, sortByPriority } from "../matching/score-tones.js";
 import {
   BREAKDOWN_LABELS,
+  CRITIQUE_VERDICT_LABELS,
+  CRITIQUE_VERDICT_TONES,
   CV_QUALITY_LABELS,
   CV_SECTION_LABELS,
   GOAL_LABELS,
@@ -12,7 +14,9 @@ import {
   VERDICT_LABELS,
   VERDICT_TONES,
   WORK_MODE_LABELS,
+  agentExchanges,
   agentName,
+  critiqueExchange,
   formatElapsed,
   isPlanned,
   orchestratorPlan,
@@ -101,6 +105,23 @@ function renderBreakdown(breakdown) {
   `;
 }
 
+function renderRescore(job) {
+  const previous = Number(job.previous_score);
+  const evidence = (job.verified_evidence ?? []).filter(Boolean);
+  if (!Number.isFinite(previous) && !evidence.length && !(job.match_attempts > 1)) {
+    return "";
+  }
+  const score = Math.round(Number(job.overall_score) || 0);
+  const change =
+    Number.isFinite(previous) && Math.round(previous) !== score
+      ? `Điểm ${Math.round(previous)} → ${score}`
+      : "Đã chấm lại";
+  const why = evidence.length
+    ? ` với bằng chứng CV Agent xác nhận: ${evidence.slice(0, 2).join("; ")}`
+    : "";
+  return `<span class="result-job-loop">${icon("loop", "icon-sm")}${escapeHtml(change + why)}</span>`;
+}
+
 function renderMatchedJob(job) {
   const score = Math.round(Number(job.overall_score) || 0);
   const place = [job.company, job.location, WORK_MODE_LABELS[job.work_mode]].filter(Boolean);
@@ -135,7 +156,7 @@ function renderMatchedJob(job) {
         <p class="result-job-action">${icon("arrow-right", "icon-sm")}<span>${escapeHtml(job.next_action)}</span></p>
         <div class="result-job-meta">
           ${facts ? `<span>${escapeHtml(facts)}</span>` : ""}
-          ${job.match_attempts > 1 ? `<span class="result-job-loop">${icon("loop", "icon-sm")}Đã so khớp lại theo yêu cầu của Reviewer</span>` : ""}
+          ${renderRescore(job)}
         </div>
         ${
           job.missing_mandatory?.length
@@ -220,9 +241,167 @@ function renderCvReview(review) {
   `;
 }
 
-function renderCareerPlan(plan) {
-  if (!plan) {
+function renderMarketDemand(demand) {
+  const items = (Array.isArray(demand) ? demand : [])
+    .filter((item) => item?.skill)
+    .sort((a, b) => (b.jobs ?? 0) - (a.jobs ?? 0));
+  if (!items.length) {
     return "";
+  }
+  return `
+    <h4 class="answer-subtitle">Nhu cầu thị trường <span class="muted">(Job Search Agent đếm cho Career Advisor)</span></h4>
+    <ul class="demand-list">
+      ${items
+        .map(
+          (item) => `<li><span>${escapeHtml(item.skill)}</span><span class="tabular">${escapeHtml(item.jobs)} tin</span></li>`,
+        )
+        .join("")}
+    </ul>
+  `;
+}
+
+/* Market outlook: what the Career Advisor's market tools read from the job
+   store for a role (monthly share, jobs per level, stated salaries). One
+   series, one hue; every value is also printed as text. */
+
+const TREND_LABELS = {
+  up: "\u2197 Đang tăng",
+  down: "\u2198 Đang giảm",
+  flat: "\u2192 Đi ngang",
+  unknown: "Chưa đủ dữ liệu để kết luận",
+};
+const OUTLOOK_LEVEL_NAMES = { all: "Mọi cấp bậc", unknown: "Không ghi cấp bậc" };
+const PAY_PERIODS = { annual: "năm", monthly: "tháng", hourly: "giờ" };
+
+function formatShare(share) {
+  return `${(Number(share ?? 0) * 100).toFixed(1).replace(".", ",")}%`;
+}
+
+function formatMoney(value) {
+  return String(Math.round(Number(value ?? 0))).replace(/\B(?=(\d{3})+(?!\d))/g, ".");
+}
+
+function monthLabel(month) {
+  const [, mm] = String(month).split("-");
+  return mm ? `T${Number(mm)}` : String(month);
+}
+
+function renderOutlookTrend(outlook) {
+  const months = (outlook.trend ?? []).filter((item) => item?.month);
+  if (!months.length) {
+    return "";
+  }
+  const peak = Math.max(...months.map((item) => Number(item.share) || 0)) || 1;
+  const columns = months
+    .map((item) => {
+      const share = Number(item.share) || 0;
+      // A month at zero draws nothing; any other month stays visible.
+      const height = share > 0 ? Math.max(4, Math.round((share / peak) * 100)) : 0;
+      const label = `${item.month}: ${formatShare(share)} (${item.jobs}/${item.total} tin)`;
+      return `
+        <li class="outlook-month" title="${escapeHtml(label)}">
+          <span class="outlook-column" aria-hidden="true"><span style="height:${height}%"></span></span>
+          <span class="tabular">${formatShare(share)}</span>
+          <span class="muted">${escapeHtml(monthLabel(item.month))}</span>
+          <span class="visually-hidden">${escapeHtml(label)}</span>
+        </li>
+      `;
+    })
+    .join("");
+  const direction = outlook.trend_direction ?? "unknown";
+  return `
+    <div class="outlook-block">
+      <div class="outlook-block-head">
+        <h5>Tỷ lệ tin trên tổng tin đăng mỗi tháng</h5>
+        <span class="badge badge-accent">${escapeHtml(TREND_LABELS[direction] ?? direction)}</span>
+      </div>
+      <ol class="outlook-trend" style="--months:${months.length}">${columns}</ol>
+    </div>
+  `;
+}
+
+function renderOutlookLevels(outlook) {
+  const levels = (outlook.levels ?? []).filter((item) => item?.level);
+  if (!levels.length) {
+    return "";
+  }
+  const rows = levels
+    .map((item) => {
+      const width = Math.max(0, Math.min(100, (Number(item.share) || 0) * 100));
+      const skills = (item.top_skills ?? []).slice(0, 5).join(", ");
+      return `
+        <li>
+          <span>${escapeHtml(item.level)}</span>
+          <span class="result-bar" title="${escapeHtml(`${item.level}: ${item.jobs} tin, ${formatShare(item.share)}`)}"><span style="width:${width}%"></span></span>
+          <span class="tabular">${escapeHtml(item.jobs)} tin · ${formatShare(item.share)}</span>
+          ${skills ? `<span class="outlook-skills muted">${escapeHtml(skills)}</span>` : ""}
+        </li>
+      `;
+    })
+    .join("");
+  return `
+    <div class="outlook-block">
+      <div class="outlook-block-head"><h5>Theo cấp bậc và kỹ năng hay gặp</h5></div>
+      <ul class="outlook-levels">${rows}</ul>
+      ${
+        outlook.unknown_level
+          ? `<p class="outlook-footnote muted">${escapeHtml(outlook.unknown_level)} tin không ghi cấp bậc, không tính vào tỷ lệ.</p>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderOutlookSalary(outlook) {
+  const bands = (outlook.salaries ?? []).filter((item) => item?.currency);
+  if (!bands.length) {
+    return "";
+  }
+  const rows = bands
+    .map(
+      (band) => `
+        <li>
+          <span>${escapeHtml(OUTLOOK_LEVEL_NAMES[band.level] ?? band.level)}</span>
+          <span>${escapeHtml(`${band.currency}/${PAY_PERIODS[band.period] ?? band.period}`)}</span>
+          <span class="tabular"><strong>${formatMoney(band.median)}</strong></span>
+          <span class="muted tabular">${formatMoney(band.p25)}–${formatMoney(band.p75)} · ${escapeHtml(band.jobs)} tin</span>
+        </li>
+      `,
+    )
+    .join("");
+  return `
+    <div class="outlook-block">
+      <div class="outlook-block-head"><h5>Lương ghi trong tin <span class="muted">(trung vị, khoảng giữa 50%)</span></h5></div>
+      <ul class="outlook-salary">${rows}</ul>
+    </div>
+  `;
+}
+
+function renderMarketOutlook(outlooks) {
+  const items = (Array.isArray(outlooks) ? outlooks : []).filter((item) => item?.role);
+  return items
+    .map((outlook) => {
+      const months = (outlook.window ?? []).length === 2 ? ` · tin đăng ${outlook.window[0]} – ${outlook.window[1]}` : "";
+      const caveats = list(outlook.caveats);
+      return `
+        <div class="outlook">
+          <div>
+            <h4 class="answer-subtitle">Thị trường: ${escapeHtml(outlook.role)}</h4>
+            <p class="outlook-footnote muted">${escapeHtml(outlook.jobs)} tin${escapeHtml(months)} · Career Advisor đọc từ kho tin tuyển dụng</p>
+          </div>
+          ${renderOutlookTrend(outlook)}
+          ${renderOutlookLevels(outlook)}
+          ${renderOutlookSalary(outlook)}
+          ${caveats ? `<div class="outlook-caveats"><h5>${icon("info", "icon-sm")}<span>Giới hạn của số liệu</span></h5>${caveats}</div>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function renderCareerPlan(plan, demand, outlook) {
+  if (!plan) {
+    return renderMarketOutlook(outlook);
   }
   const roles = (plan.recommended_roles ?? [])
     .map(
@@ -276,6 +455,8 @@ function renderCareerPlan(plan) {
     .join("");
   return `
     <p class="answer-lead"><strong>Mục tiêu:</strong> ${escapeHtml(plan.career_goal)}</p>
+    ${renderMarketDemand(demand)}
+    ${renderMarketOutlook(outlook)}
     ${roadmap ? `<h4 class="answer-subtitle">Lộ trình</h4><ol class="roadmap">${roadmap}</ol>` : ""}
     ${gaps ? `<h4 class="answer-subtitle">Kỹ năng cần bổ sung</h4><ul class="result-gaps">${gaps}</ul>` : ""}
     ${roles ? `<h4 class="answer-subtitle">Vị trí phù hợp</h4><ul class="result-gaps">${roles}</ul>` : ""}
@@ -297,6 +478,35 @@ function renderCoverLetter(letter, runId) {
       <pre class="answer-letter-text">${escapeHtml(letter.full_text)}</pre>
       ${warnings ? `<h4 class="answer-subtitle">Cần kiểm tra lại</h4>${warnings}` : ""}
     </div>
+  `;
+}
+
+function renderCritiqueResponses(responses) {
+  const items = Array.isArray(responses) ? responses : [];
+  if (!items.length) {
+    return "";
+  }
+  return `
+    <ul class="critique-list">
+      ${items
+        .map(
+          (item) => `
+            <li class="answer-card critique-card is-${escapeHtml(item.verdict)}">
+              <div class="answer-card-head">
+                <strong>${escapeHtml(agentName(item.agent))}</strong>
+                <span class="badge ${CRITIQUE_VERDICT_TONES[item.verdict] ?? "tone-partial"}">${escapeHtml(CRITIQUE_VERDICT_LABELS[item.verdict] ?? item.verdict)}</span>
+              </div>
+              <p>${escapeHtml(item.reply)}</p>
+              ${
+                (item.evidence ?? []).length
+                  ? `<div class="critique-evidence"><h5>Bằng chứng đã kiểm tra</h5>${list(item.evidence)}</div>`
+                  : ""
+              }
+            </li>
+          `,
+        )
+        .join("")}
+    </ul>
   `;
 }
 
@@ -390,6 +600,53 @@ export function renderAgentLog(messages) {
   `;
 }
 
+function renderExchanges(messages) {
+  const exchanges = agentExchanges(messages);
+  if (!exchanges.length) {
+    return "";
+  }
+  return `
+    <ul class="agent-exchanges" aria-label="Trao đổi giữa các agent">
+      ${exchanges
+        .map(
+          (item) => `
+            <li class="agent-exchange is-${escapeHtml(item.type)}${item.found ? " is-found" : ""}">
+              ${icon(item.type === "request" ? "loop" : "arrow-right", "icon-sm")}
+              <div>
+                <strong>${escapeHtml(item.fromName)} → ${escapeHtml(item.toName)}</strong>
+                <p>${escapeHtml(item.question)}</p>
+                ${item.answer ? `<p class="agent-exchange-answer">${escapeHtml(item.answer)}</p>` : ""}
+              </div>
+            </li>
+          `,
+        )
+        .join("")}
+    </ul>
+  `;
+}
+
+/** While the run is going: which agent got the user's critique and its verdict. */
+function renderCritiqueProgress(messages) {
+  const critique = critiqueExchange(messages);
+  if (!critique) {
+    return "";
+  }
+  const answer = critique.answers.at(-1);
+  const reply = answer
+    ? `${CRITIQUE_VERDICT_LABELS[answer.verdict] ?? answer.verdict ?? ""}: ${answer.reply}`
+    : "Đang kiểm tra ý kiến của bạn với bằng chứng…";
+  return `
+    <div class="agent-exchange is-critique${answer ? " is-found" : ""}">
+      ${icon("flag", "icon-sm")}
+      <div>
+        <strong>Bạn → ${escapeHtml(critique.toName)}</strong>
+        <p>${escapeHtml(critique.content)}</p>
+        <p class="agent-exchange-answer">${escapeHtml(reply)}</p>
+      </div>
+    </div>
+  `;
+}
+
 function renderLoops(messages) {
   const loops = reviewerLoops(messages);
   if (!loops.length) {
@@ -414,9 +671,11 @@ export function renderTrace(run) {
   const result = run?.result;
   const agents = (run?.plan ?? []).length;
   const rounds = result?.review?.rounds ?? 0;
+  const exchanges = agentExchanges(run?.messages).length;
   const elapsed = formatElapsed(run?.created_at, run?.completed_at);
   const summary = [
     agents ? `${agents} agent` : "Trả lời trực tiếp",
+    exchanges ? `${exchanges} trao đổi giữa agent` : "",
     rounds ? `${rounds} vòng kiểm duyệt` : "",
     elapsed,
   ]
@@ -428,6 +687,7 @@ export function renderTrace(run) {
       <div class="answer-trace-body">
         ${plan ? `<p class="answer-trace-plan">${escapeHtml(plan.content)}</p>` : ""}
         ${agents ? renderSteps(run) : ""}
+        ${renderExchanges(run?.messages)}
         ${renderLoops(run?.messages)}
         ${result?.review?.approved_reason ? `<p class="result-review-approved">${icon("check", "icon-sm")}<span>${escapeHtml(result.review.approved_reason)}</span></p>` : ""}
         ${list(result?.review?.remaining_issues, "answer-list is-warning")}
@@ -459,6 +719,7 @@ export function renderAnswer(run) {
   const listings = result.job_listings ?? [];
 
   return `
+    ${section("Phản hồi ý kiến của bạn", renderCritiqueResponses(result.critique_responses), { iconName: "check" })}
     <div class="answer-text">${renderMarkdownLite(result.answer)}</div>
     ${attach ? `<div class="answer-actions">${attach}</div>` : ""}
     ${section(
@@ -476,7 +737,7 @@ export function renderAnswer(run) {
       { iconName: "search", count: listings.length },
     )}
     ${section("Nhận xét CV", renderCvReview(result.cv_review), { iconName: "pen" })}
-    ${section("Lộ trình nghề nghiệp", renderCareerPlan(result.career_plan), { iconName: "trend" })}
+    ${section("Lộ trình nghề nghiệp", renderCareerPlan(result.career_plan, result.market_demand, result.market_outlook), { iconName: "trend" })}
     ${section("Thư ứng tuyển", renderCoverLetter(result.cover_letter, run.run_id), { iconName: "mail" })}
     ${section("Kỹ năng cần bổ sung", renderSkillGaps(result.skill_gaps), { iconName: "layers" })}
     ${section("Cải thiện CV", list(result.cv_improvements), { iconName: "pen" })}
@@ -508,6 +769,8 @@ function renderProgress(run) {
       ${isPlanned(run) ? `<div class="chat-progress-goals">${renderGoals(run.goals)}</div>` : ""}
       ${plan ? `<p class="chat-progress-plan">${escapeHtml(plan.content)}</p>` : ""}
       ${isPlanned(run) && (run.plan ?? []).length ? renderSteps(run) : ""}
+      ${renderCritiqueProgress(run?.messages)}
+      ${renderExchanges(run?.messages)}
       ${renderLoops(run?.messages)}
     </div>
   `;

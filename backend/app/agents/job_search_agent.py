@@ -1,10 +1,17 @@
 """Job Search Agent: an observe -> decide -> act loop over the search engine.
 
+Goal: job posts that serve the request (and the CV, when there is one).
+
 The agent sits on top of the whole hybrid search (``HybridJobSearchService``,
 which turns each request into a plan with ``JobSearchQueryAnalyzer``). It
 observes the results of a search, and the LLM decides through tool calls
-whether to accept them or to run another search
-with a rewritten query or relaxed filters, then which attempt the user sees.
+(``SearchJobs`` / ``FinishSearch``) whether to accept them or to run another
+search with a rewritten query or relaxed filters, then which attempt the
+user sees. Feedback from another agent or the user (``feedback``) is part of
+what it judges the results against.
+
+It also answers other agents: ``skill_demand`` tells the Career Advisor
+Agent how many open jobs ask for each skill.
 
 The loop is bounded (``max_searches``) and fails safe: if the LLM call fails or
 misbehaves, the user still gets the results of the deterministic first search.
@@ -42,6 +49,7 @@ from app.schemas.job_search_agent import (
     SearchJobs,
 )
 from app.schemas.job_search_context import JobSearchContext
+from app.schemas.recommendation import SkillDemand
 
 LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +67,41 @@ class JobSearchExecutor(Protocol):
     async def search(
         self, request: JobSearchRequest, *, context: JobSearchContext | None = None
     ) -> JobSearchResult: ...
+
+
+async def skill_demand(
+    search_service: JobSearchExecutor,
+    skills: list[str],
+    *,
+    role: str | None = None,
+    locations: list[str] | None = None,
+) -> list[SkillDemand]:
+    """How many open jobs ask for each skill: one filtered count per skill
+    (the skill filter matches the job's skill list)."""
+
+    async def count(skill: str) -> SkillDemand | None:
+        query = (role or skill)[:200]
+        request = JobSearchRequest(
+            query=query,
+            filters=JobSearchFilters(skills=[skill], locations=list(locations or [])),
+            page=1,
+            page_size=1,
+            infer_filters=False,
+        )
+        try:
+            result = await search_service.search(request)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.warning(
+                "Skill demand count failed", extra={"error_type": type(exc).__name__}
+            )
+            return None
+        return SkillDemand(skill=skill, jobs=result.total, query=query)
+
+    unique = list(dict.fromkeys(skill.strip() for skill in skills if skill.strip()))[:5]
+    results = await asyncio.gather(*(count(skill) for skill in unique))
+    return [item for item in results if item is not None]
 
 
 @dataclass(frozen=True)
@@ -100,9 +143,9 @@ class JobSearchAgent:
     ) -> JobSearchAgentOutcome:
         """Search, observe, and decide whether to search again.
 
-        ``feedback`` is a message from another agent (the Job Matching Agent)
-        explaining why an earlier search of this turn served the user poorly;
-        the agent takes it into account when judging the new results.
+        ``feedback`` explains why an earlier search served the user poorly
+        (from the Matching Agent, the Reviewer or the user's critique); the
+        agent takes it into account when judging the new results.
         """
         # Attempt 1 is the user's request, unchanged. A failure here propagates
         # exactly as it did before the agent existed.

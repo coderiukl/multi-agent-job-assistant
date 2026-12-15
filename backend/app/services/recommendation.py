@@ -5,8 +5,9 @@ take minutes (several LLM calls per agent), so it executes in the
 background: ``start`` returns at once and the client polls ``get``, which
 shows the Orchestrator's plan, which agent is working, the agents' message
 log and, at the end, the answer. Runs of one conversation share a thread
-id; a new message sees the earlier turns, the jobs shown last and the CV
-attached earlier. Runs are persisted per user.
+id; a new message sees the earlier turns, the previous answer (so the user
+can dispute it), the jobs shown last and the CV attached earlier. Runs are
+persisted per user.
 """
 
 import asyncio
@@ -51,13 +52,22 @@ logger = logging.getLogger(__name__)
 ACTIVE_STATUSES = frozenset(
     {RecommendationRunStatus.QUEUED, RecommendationRunStatus.RUNNING}
 )
-REPORT_KINDS = frozenset({MessageKind.RESULT, MessageKind.FINAL, MessageKind.FEEDBACK})
+# Messages that show an agent has worked: reports, requests to another
+# agent, and answers to another agent's question or to the user's critique.
+REPORT_KINDS = frozenset(
+    {
+        MessageKind.RESULT,
+        MessageKind.FINAL,
+        MessageKind.FEEDBACK,
+        MessageKind.ANSWER,
+    }
+)
 HISTORY_TURNS = 4
 TITLE_CHARS = 60
 
 
 class StoredCVReparser:
-    """Lets the CV Parser Agent read the uploaded file again."""
+    """Lets the CV Agent read the uploaded file again."""
 
     def __init__(self, *, storage: StorageService, processing: CVProcessingService):
         self._storage = storage
@@ -79,15 +89,18 @@ def build_steps(
 ) -> list[AgentStep]:
     """Progress of every agent, derived from the message log. Once the
     Orchestrator has planned (``plan`` is not None), agents outside the plan
-    are skipped."""
-    always = {PipelineAgent.ORCHESTRATOR, PipelineAgent.FINAL_RECOMMENDATION}
+    are skipped, unless another agent consulted them. ``current`` None while
+    the run is active means the Orchestrator is composing the answer."""
+    if active and current is None:
+        current = PipelineAgent.ORCHESTRATOR
     steps: list[AgentStep] = []
     for agent in WORKFLOW_AGENTS:
         if agent == PipelineAgent.ORCHESTRATOR:
             reports = [
                 message
                 for message in messages
-                if message.sender == agent and message.kind == MessageKind.TASK
+                if message.sender == agent
+                and message.kind in (MessageKind.TASK, MessageKind.FINAL)
             ]
         else:
             reports = [
@@ -99,7 +112,11 @@ def build_steps(
             status = AgentStepStatus.RUNNING
         elif reports:
             status = AgentStepStatus.DONE
-        elif plan is not None and agent not in always and agent not in plan:
+        elif (
+            plan is not None
+            and agent != PipelineAgent.ORCHESTRATOR
+            and agent not in plan
+        ):
             status = AgentStepStatus.SKIPPED
         else:
             status = AgentStepStatus.PENDING
@@ -122,6 +139,7 @@ class _LiveRun:
     data: RecommendationRunData
     history: list[ConversationTurn]
     previous_jobs: list[JobPosting]
+    previous_result: FinalRecommendation | None = None
     task: asyncio.Task[None] | None = None
 
 
@@ -140,9 +158,12 @@ def conversation_title(runs: Sequence[RecommendationRunData]) -> str:
 
 def conversation_context(
     runs: Sequence[RecommendationRunData],
-) -> tuple[list[ConversationTurn], list[JobPosting], str | None]:
+) -> tuple[
+    list[ConversationTurn], list[JobPosting], str | None, FinalRecommendation | None
+]:
     """What a new message inherits from the earlier turns: the last
-    exchanges, the jobs shown most recently and the CV attached last."""
+    exchanges, the jobs shown most recently, the CV attached last and the
+    previous answer (which the user may dispute)."""
     answered = [run for run in runs if run.result is not None]
     history = [
         ConversationTurn(
@@ -160,7 +181,8 @@ def conversation_context(
         [],
     )
     cv_id = next((run.cv_id for run in reversed(runs) if run.cv_id), None)
-    return history, previous_jobs, cv_id
+    previous_result = answered[-1].result if answered else None
+    return history, previous_jobs, cv_id, previous_result
 
 
 class RecommendationRunService:
@@ -207,7 +229,9 @@ class RecommendationRunService:
                 raise ResourceNotFoundException(
                     resource="Conversation", identifier=thread_id
                 )
-        history, previous_jobs, earlier_cv = conversation_context(earlier)
+        history, previous_jobs, earlier_cv, previous_result = conversation_context(
+            earlier
+        )
 
         data = RecommendationRunData(
             run_id=uuid4(),
@@ -223,6 +247,7 @@ class RecommendationRunService:
             data=data,
             history=history,
             previous_jobs=previous_jobs,
+            previous_result=previous_result,
         )
         self._live[data.run_id] = live
         await self._repository.save(user_id=user_id, run=data)
@@ -284,7 +309,13 @@ class RecommendationRunService:
                 self._live.pop(run_id, None)
         await self._repository.delete_thread(user_id=user_id, thread_id=thread_id)
 
-    async def delete_for_cv(self, *, user_id: UUID, cv_id: str) -> None:
+    async def delete_for_cv(self, *, user_id: UUID, cv_id: str) -> list[UUID]:
+        """Delete the runs that used the CV; returns their conversations."""
+        threads = [
+            run.conversation_id
+            for run in await self._user_runs(user_id)
+            if run.cv_id == cv_id
+        ]
         for run_id, live in list(self._live.items()):
             if live.user_id == user_id and live.data.cv_id == cv_id:
                 if live.task is not None and not live.task.done():
@@ -292,6 +323,7 @@ class RecommendationRunService:
                     await asyncio.gather(live.task, return_exceptions=True)
                 self._live.pop(run_id, None)
         await self._repository.delete_for_cv(user_id=user_id, cv_id=cv_id)
+        return list(dict.fromkeys(threads))
 
     async def close(self) -> None:
         tasks = [
@@ -346,6 +378,7 @@ class RecommendationRunService:
             "cv_id": run.cv_id,
             "history": live.history,
             "previous_jobs": live.previous_jobs,
+            "previous_result": live.previous_result,
         }
         self._set(live, status=RecommendationRunStatus.RUNNING)
         try:

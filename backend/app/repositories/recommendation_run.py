@@ -1,6 +1,7 @@
 """Persistence of assistant runs: one JSON file per user message."""
 
 import asyncio
+import json
 import logging
 import os
 from pathlib import Path
@@ -75,13 +76,49 @@ class LocalJsonRecommendationRunRepository:
         for run in await self.list_for_user(user_id):
             if run.cv_id == cv_id:
                 await asyncio.to_thread(self._path(run.run_id).unlink, missing_ok=True)
+        # Runs saved by an older version may no longer validate; they still
+        # hold data from the CV and go with it.
+        for path in await self._unreadable_for_user(user_id):
+            if self._raw_field(path, "cv_id") == cv_id:
+                await asyncio.to_thread(path.unlink, missing_ok=True)
 
     async def delete_thread(self, *, user_id: UUID, thread_id: UUID) -> None:
         for run in await self.list_for_user(user_id):
             if run.conversation_id == thread_id:
                 await asyncio.to_thread(self._path(run.run_id).unlink, missing_ok=True)
 
-    async def _read(self, path: Path) -> StoredRecommendationRun | None:
+    async def _unreadable_for_user(self, user_id: UUID) -> list[Path]:
+        paths = await asyncio.to_thread(lambda: list(self._directory.glob("*.json")))
+        found: list[Path] = []
+        for path in paths:
+            if await self._read(path, quiet=True) is not None:
+                continue
+            if self._raw_value(path, "user_id") == str(user_id):
+                found.append(path)
+        return found
+
+    @staticmethod
+    def _raw(path: Path) -> dict | None:
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    @classmethod
+    def _raw_value(cls, path: Path, key: str) -> str | None:
+        value = (cls._raw(path) or {}).get(key)
+        return str(value) if value is not None else None
+
+    @classmethod
+    def _raw_field(cls, path: Path, key: str) -> str | None:
+        run = (cls._raw(path) or {}).get("run")
+        value = run.get(key) if isinstance(run, dict) else None
+        return str(value) if value is not None else None
+
+    async def _read(
+        self, path: Path, *, quiet: bool = False
+    ) -> StoredRecommendationRun | None:
         try:
             async with aiofiles.open(path, encoding="utf-8") as source:
                 payload = await source.read()
@@ -89,6 +126,8 @@ class LocalJsonRecommendationRunRepository:
         except FileNotFoundError:
             return None
         except (OSError, ValidationError):
+            if quiet:
+                return None
             logger.warning(
                 "Skipping an unreadable recommendation run",
                 extra={"path": path.name},

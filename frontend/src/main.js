@@ -4,8 +4,7 @@ import {
   getStoredUserId,
   setAuthenticatedUser,
 } from "./core/auth-storage.js";
-import { clearConversationCache } from "./core/conversation-cache.js";
-import { clearConversationStorage } from "./core/conversation-storage.js";
+import { clearLegacyConversationData } from "./core/legacy-storage.js";
 import { elements } from "./core/elements.js";
 import { createAuthController } from "./features/auth/auth-controller.js";
 import {
@@ -36,9 +35,8 @@ async function bootstrapApplication() {
     return;
   }
 
-  // Drop storage that was not scoped to an account (left by older versions).
-  clearConversationStorage(null);
-  await clearConversationCache(null);
+  // Drop what the old /conversation chat left in this browser.
+  clearLegacyConversationData(getStoredUserId());
 
   authController.showWorkspace(user);
 
@@ -52,11 +50,6 @@ async function clearPrivateData(userId = getStoredUserId()) {
   elements.appShell.hidden = true;
 
   forgetAssistantSession(userId);
-  clearConversationStorage(userId);
-
-  try {
-    await clearConversationCache(userId);
-  } finally {
-    forgetAuthenticatedUser();
-  }
+  clearLegacyConversationData(userId);
+  forgetAuthenticatedUser();
 }

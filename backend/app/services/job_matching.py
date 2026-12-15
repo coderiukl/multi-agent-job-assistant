@@ -6,7 +6,7 @@ import re
 from collections import OrderedDict
 from collections.abc import Mapping
 
-from app.agents.job_matching_agent import JobMatchingAgent
+from app.tools.match_scorer import JobMatchScorer
 from app.schemas.job_matching import (
     JobMatchingAssessment,
     JobMatchingInput,
@@ -98,7 +98,7 @@ class JobMatchingService:
     def __init__(
         self,
         *,
-        agent: JobMatchingAgent,
+        agent: JobMatchScorer,
         dimension_weights: Mapping[MatchDimension, float] | None = None,
         model_version: str = "unknown",
         cache_size: int = 256,

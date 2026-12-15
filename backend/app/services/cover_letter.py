@@ -1,6 +1,6 @@
 import logging
 
-from app.agents.cover_letter_agent import CoverLetterAgent
+from app.tools.cover_letter_drafter import CoverLetterDrafter
 from app.schemas.cover_letter import (
     CoverLetterDraft,
     CoverLetterInput,
@@ -16,7 +16,7 @@ UNGROUNDED_CONFIDENCE_CAP = 0.5
 
 
 class CoverLetterService:
-    def __init__(self, *, agent: CoverLetterAgent) -> None:
+    def __init__(self, *, agent: CoverLetterDrafter) -> None:
         self._agent = agent
 
     async def generate(self, letter_input: CoverLetterInput) -> CoverLetterResult:

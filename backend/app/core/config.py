@@ -69,20 +69,23 @@ class Settings(BaseSettings):
     job_search_agent_enabled: bool = True
     job_search_agent_max_searches: int = Field(default=3, ge=1, le=5)
 
-    # Multi-agent coordination (Supervisor + feedback between agents).
-    # llm_on_event: the Supervisor LLM decides when a worker raises a request
-    # or reports a problem; llm_always: after every report; rules: never.
-    multi_agent_supervisor_mode: Literal["llm_on_event", "llm_always", "rules"] = (
-        "llm_on_event"
-    )
-    multi_agent_max_handoffs: int = Field(default=8, ge=1, le=20)
-    multi_agent_feedback_enabled: bool = True
-    multi_agent_max_feedback_rounds: int = Field(default=1, ge=0, le=3)
-    multi_agent_low_fit_threshold: float = Field(default=60.0, ge=0.0, le=100.0)
-    multi_agent_cover_letter_revision: bool = True
+    # Job assistant workflow: Orchestrator, worker agents and a Reviewer that
+    # can send work back (at most max_revisions per agent).
+    # orchestrator_mode llm: an LLM decides at choice points (an agent's
+    # request, a failure); rules: the plan and the rules always decide.
+    orchestrator_mode: Literal["llm", "rules"] = "llm"
+    orchestrator_max_steps: int = Field(default=30, ge=6, le=60)
+    # Requests between agents the Orchestrator may honour (per pair), and
+    # retries of a failed agent.
+    agent_max_peer_requests: int = Field(default=1, ge=0, le=3)
+    agent_max_retries: int = Field(default=1, ge=0, le=3)
+    # Step budgets of the agents' observe -> decide -> act loops.
+    agent_max_steps: int = Field(default=4, ge=2, le=8)
+    # Questions an agent may ask the CV Agent in one turn.
+    agent_max_cv_questions: int = Field(default=2, ge=0, le=5)
+    # Below this best score the Matching Agent may ask for a new search.
+    matching_low_fit_threshold: float = Field(default=60.0, ge=0.0, le=100.0)
 
-    # CV -> job recommendation workflow: Orchestrator, worker agents and a
-    # Reviewer that can send work back (at most max_revisions per agent).
     recommendation_max_matches: int = Field(default=5, ge=1, le=10)
     recommendation_min_usable_jds: int = Field(default=3, ge=1, le=10)
     recommendation_max_revisions: int = Field(default=1, ge=0, le=3)
@@ -189,17 +192,6 @@ class Settings(BaseSettings):
     # Dense + sparse fusion for semantic job retrieval (app/vectorstores/fusion.py)
     vector_fusion_mode: Literal["dense", "sparse", "linear", "rrf"] = "linear"
     vector_fusion_dense_weight: float = Field(default=0.7, ge=0.0, le=1.0)
-
-    # Conversation Memory
-    conversation_memory_backend: Literal[
-        "memory",
-        "postgres",
-    ] = "memory"
-    conversation_memory_pool_size: int = Field(
-        default=5,
-        ge=1,
-        le=20,
-    )
 
     # Upload size conversion
     @property

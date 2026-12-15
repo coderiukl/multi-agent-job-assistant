@@ -7,6 +7,7 @@ from app.schemas.cv_profile import CVProfile
 from app.schemas.recommendation import (
     CandidateProfile,
     ConversationTurn,
+    CritiqueResponse,
     CVCompleteness,
     FinalRecommendation,
     FoundJob,
@@ -18,17 +19,20 @@ from app.schemas.recommendation import (
     RequestAnalysis,
     ReviewDecision,
     SearchRound,
+    MarketOutlook,
+    SkillDemand,
 )
 
 
 class RecommendationState(TypedDict, total=False):
     # Input: the user's message, the attached CV (optional) and what the
-    # conversation already holds.
+    # conversation already holds (the previous answer, the jobs it showed).
     run_id: str
     request: str
     cv_id: str | None
     history: list[ConversationTurn]
     previous_jobs: list[JobPosting]
+    previous_result: FinalRecommendation | None
 
     # Orchestrator. analysis is what the user wants; plan the agents that
     # will work on it; target_jobs the jobs the user named (pasted JD, job
@@ -37,39 +41,53 @@ class RecommendationState(TypedDict, total=False):
     plan: list[PipelineAgent]
     target_jobs: list[JobPosting]
 
-    # Coordination. messages is the shared log every agent posts to;
-    # next_agent is who acts next (set by the Orchestrator or the Reviewer);
-    # completed_steps are the planned steps whose output is up to date.
+    # Coordination. messages is the shared log every agent posts to (the
+    # blackboard and the trace); next_agent is who acts next (None: the
+    # Orchestrator composes the answer); completed_steps are the planned
+    # steps whose output is up to date.
     messages: list[PipelineMessage]
     next_agent: PipelineAgent | None
     completed_steps: list[PipelineAgent]
     steps_taken: int
     # Times the Reviewer sent work back, per target agent.
     revision_counts: dict[str, int]
+    # Agent-to-agent requests (feedback messages between workers) the
+    # Orchestrator has handled, and how many it honoured per sender>receiver.
+    handled_requests: list[int]
+    request_counts: dict[str, int]
+    # Retries after a failure, per agent.
+    retry_counts: dict[str, int]
+    # Why the Orchestrator decided to finish.
+    finish_reason: str | None
 
-    # CV Parser Agent
+    # CV Agent
     cv_profile: CVProfile | None
     cv_completeness: CVCompleteness | None
-
-    # Candidate Profiler Agent
     candidate_profile: CandidateProfile | None
+    cv_review: CVAnalysisResult | None
 
-    # Job Search Agent
+    # Job Search Agent (the JD Parser tool turns found jobs into parsed jobs)
     search_rounds: list[SearchRound]
     found_jobs: list[FoundJob]
-
-    # JD Parser Agent
     parsed_jobs: list[ParsedJob]
 
     # Matching Agent (one outcome per job)
     match_outcomes: list[JobMatchOutcome]
 
-    # Specialists
-    cv_review: CVAnalysisResult | None
+    # Career Advisor Agent (and the Job Search Agent's answer about demand)
     career_plan: CareerAdviceResult | None
+    market_demand: list[SkillDemand]
+    # The Career Advisor's market tools: levels, salary and trend per role.
+    market_outlook: list[MarketOutlook]
+
+    # Cover Letter Writer Agent
     cover_letter: CoverLetterResult | None
+    cover_letter_job: JobPosting | None
+
     # Agents whose last attempt failed (their error code).
     agent_errors: dict[str, str]
+    # How the agents answered the user's critique of the previous answer.
+    critique_responses: list[CritiqueResponse]
 
     # Reviewer Agent
     reviews: list[ReviewDecision]
