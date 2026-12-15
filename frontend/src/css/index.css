@@ -10,16 +10,7 @@
 
 /* Shell */
 @import "./layout.css";
-@import "./components/history.css";
-@import "./components/chat.css";
-@import "./components/composer.css";
-@import "./components/results.css";
-@import "./components/drawer.css";
 
 /* Features */
 @import "./features/auth.css";
-@import "./features/jobs.css";
-@import "./features/insights.css";
-@import "./features/cv-analysis.css";
-@import "./features/career-advice.css";
-@import "./features/cover-letter.css";
+@import "./features/assistant.css";

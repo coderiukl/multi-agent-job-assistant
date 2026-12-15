@@ -91,6 +91,7 @@ class ConversationService:
                     "workflow_job_match_outcomes", []
                 ),
                 matching_execution=state.get("matching_execution"),
+                agent_messages=state.get("agent_messages") or [],
                 search_context=state.get("search_context", ConversationSearchContext()),
             )
 
@@ -435,6 +436,9 @@ class ConversationService:
         result["matching_execution"] = to_json_compatible(
             state.get("matching_execution")
         )
+        result["agent_messages"] = to_json_compatible(
+            state.get("agent_messages") or []
+        )
 
         return result
 
@@ -477,6 +481,7 @@ class ConversationService:
                     "workflow_job_match_outcomes", []
                 ),
                 matching_execution=state.get("matching_execution"),
+                agent_messages=state.get("agent_messages") or [],
                 search_context=state.get("search_context", ConversationSearchContext()),
             )
 
@@ -500,6 +505,7 @@ class ConversationService:
             workflow_job_matches=state.get("workflow_job_matches", []),
             workflow_job_match_outcomes=state.get("workflow_job_match_outcomes", []),
             matching_execution=state.get("matching_execution"),
+            agent_messages=state.get("agent_messages") or [],
             search_context=state.get("search_context", ConversationSearchContext()),
         )
 

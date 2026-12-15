@@ -61,6 +61,10 @@ class CareerAdviceAgent:
                 "cv_profile": cv_profile,
                 "matching_results": matching_results,
                 "matching_execution": matching_execution,
+                "agent_notes": (
+                    "\n".join(f"- {note}" for note in advice_input.agent_notes)
+                    or "(none)"
+                ),
             }
         )
 

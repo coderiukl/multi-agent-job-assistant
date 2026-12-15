@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta
       name="description"
-      content="Job Search AI – không gian làm việc nghề nghiệp với các AI Agent: phân tích CV, tìm việc, so khớp JD, tư vấn lộ trình và viết thư ứng tuyển."
+      content="Job Search AI – trợ lý tìm việc dạng chat: nhắn tự nhiên, kèm CV nếu muốn; Orchestrator tự điều phối các AI Agent và trả về một câu trả lời hoàn chỉnh."
     />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" content="#f7f6f3" media="(prefers-color-scheme: light)" />
@@ -66,6 +66,8 @@
         <symbol id="i-chat" viewBox="0 0 24 24"><path d="M20.5 12a8.5 8.5 0 0 1-12.4 7.5L3.5 20.5l1-4.4A8.5 8.5 0 1 1 20.5 12z" /></symbol>
         <symbol id="i-scan" viewBox="0 0 24 24"><path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16M8 10h8M8 14h5" /></symbol>
         <symbol id="i-trend" viewBox="0 0 24 24"><path d="m3 17 6-6 4 4 8-8" /><path d="M15 7h6v6" /></symbol>
+        <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 15V4M7 9l5-5 5 5" /><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15" /></symbol>
+        <symbol id="i-loop" viewBox="0 0 24 24"><path d="M17 3l3 3-3 3" /><path d="M20 6H9a5 5 0 0 0 0 10h1" /><path d="M7 21l-3-3 3-3" /><path d="M4 18h11a5 5 0 0 0 0-10h-1" /></symbol>
         <symbol id="i-list-check" viewBox="0 0 24 24"><path d="M11 6h9M11 12h9M11 18h9M3.5 6l1.5 1.5L7.5 5M3.5 12l1.5 1.5 2.5-2.5M3.5 18l1.5 1.5 2.5-2.5" /></symbol>
         <!-- Brand mark: a career route from origin to destination. -->
         <symbol id="brand-mark" viewBox="0 0 32 32">
@@ -94,19 +96,23 @@
         <div class="auth-intro-content">
           <p class="eyebrow">Career workspace · Multi-Agent</p>
           <h1 id="auth-intro-title">
-            Từ CV đến công việc phù hợp, <em>có lộ trình rõ ràng.</em>
+            Hỏi một câu, <em>cả nhóm agent cùng trả lời.</em>
           </h1>
           <p class="auth-lede">
-            Năm AI Agent chuyên biệt cùng làm việc trên hồ sơ của bạn. Bạn luôn là người
-            xác nhận trước khi một bước quan trọng được thực hiện.
+            Trò chuyện như với một chatbot, kèm CV khi cần. Orchestrator tự phân tích yêu cầu, giao việc
+            cho các agent chuyên biệt, Reviewer kiểm duyệt và gửi lại việc khi chưa đạt, rồi trả về một
+            câu trả lời hoàn chỉnh.
           </p>
 
           <ol class="auth-agents" aria-label="Các agent trong hệ thống">
-            <li><span class="auth-agent-index">01</span><span><strong>Phân tích CV</strong> Điểm mạnh, khoảng trống và đề xuất ưu tiên</span></li>
-            <li><span class="auth-agent-index">02</span><span><strong>Tìm việc</strong> Lọc theo vai trò, địa điểm và cấp độ</span></li>
-            <li><span class="auth-agent-index">03</span><span><strong>So khớp JD</strong> Bằng chứng từ CV cho từng yêu cầu</span></li>
-            <li><span class="auth-agent-index">04</span><span><strong>Tư vấn lộ trình</strong> Kỹ năng cần học theo từng giai đoạn</span></li>
-            <li><span class="auth-agent-index">05</span><span><strong>Thư ứng tuyển</strong> Bản nháp để bạn duyệt và chỉnh sửa</span></li>
+            <li><span class="auth-agent-index">01</span><span><strong>CV Parser</strong> Trích xuất CV và kiểm tra độ đầy đủ</span></li>
+            <li><span class="auth-agent-index">02</span><span><strong>Candidate Profiler</strong> Vị trí, cấp độ và kỹ năng cốt lõi</span></li>
+            <li><span class="auth-agent-index">03</span><span><strong>Job Search</strong> Tìm tin tuyển dụng phù hợp hồ sơ</span></li>
+            <li><span class="auth-agent-index">04</span><span><strong>JD Parser</strong> Tách yêu cầu, loại JD thiếu dữ liệu</span></li>
+            <li><span class="auth-agent-index">05</span><span><strong>Matching</strong> Chấm điểm theo bằng chứng trong CV</span></li>
+            <li><span class="auth-agent-index">06</span><span><strong>CV Analyst · Career Advisor · Cover Letter</strong> Nhận xét CV, lộ trình, thư ứng tuyển</span></li>
+            <li><span class="auth-agent-index">07</span><span><strong>Reviewer</strong> Kiểm duyệt, gửi phản hồi khi chưa đạt</span></li>
+            <li><span class="auth-agent-index">08</span><span><strong>Final Answer</strong> Một câu trả lời hoàn chỉnh</span></li>
           </ol>
         </div>
 
@@ -192,334 +198,86 @@
     </main>
 
     <!-- ============================ WORKSPACE ============================ -->
-    <div id="app-shell" class="app-shell" hidden>
+    <div id="app-shell" class="app-shell chat-shell" hidden>
       <header class="app-header">
         <div class="app-header-start">
-          <button id="history-drawer-button" class="icon-button app-header-history" type="button"
-            aria-label="Mở lịch sử trò chuyện" aria-controls="conversation-sidebar" aria-expanded="false">
-            <svg class="icon" aria-hidden="true"><use href="#i-menu" /></svg>
+          <button id="sidebar-toggle" class="icon-button chat-sidebar-toggle" type="button"
+            aria-label="Danh sách cuộc trò chuyện" aria-controls="chat-sidebar" title="Danh sách cuộc trò chuyện">
+            <svg class="icon" aria-hidden="true"><use href="#i-sidebar" /></svg>
           </button>
-
           <a class="brand" href="/" aria-label="Job Search AI – trang chủ">
             <svg class="brand-mark" aria-hidden="true"><use href="#brand-mark" /></svg>
             <span class="brand-name">Job Search AI</span>
           </a>
+          <span class="flow-header-tag">Multi-Agent Assistant</span>
         </div>
 
         <div class="header-actions">
-          <button id="toggle-results-button" class="btn btn-ghost btn-sm results-toggle-button" type="button"
-            aria-expanded="false" aria-controls="results-panel" hidden>
-            <svg class="icon" aria-hidden="true"><use href="#i-panel-right" /></svg>
-            <span class="results-toggle-label">Xem kết quả</span>
-          </button>
-
           <button id="theme-toggle" class="icon-button" type="button" aria-label="Chuyển giao diện sáng/tối"
             title="Chuyển giao diện sáng/tối">
             <svg class="icon theme-icon-light" aria-hidden="true"><use href="#i-moon" /></svg>
             <svg class="icon theme-icon-dark" aria-hidden="true"><use href="#i-sun" /></svg>
           </button>
 
-          <button id="new-chat-button" class="btn btn-secondary btn-sm new-chat-button" type="button">
-            <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
-            <span class="new-chat-label">Cuộc trò chuyện mới</span>
-          </button>
-
-          <button id="mobile-logout-button" class="icon-button mobile-logout-button" type="button"
-            aria-label="Đăng xuất" title="Đăng xuất">
-            <svg class="icon" aria-hidden="true"><use href="#i-logout" /></svg>
-          </button>
-        </div>
-      </header>
-
-      <nav class="mobile-workspace-tabs segmented" aria-label="Chọn khu vực làm việc" role="tablist">
-        <button type="button" class="segmented-item mobile-tab is-active" data-panel="chat"
-          aria-controls="chat-panel" aria-selected="true" role="tab">
-          <svg class="icon" aria-hidden="true"><use href="#i-chat" /></svg>
-          Trò chuyện
-        </button>
-        <button id="mobile-results-tab" type="button" class="segmented-item mobile-tab" data-panel="results"
-          aria-controls="results-panel" aria-selected="false" role="tab" hidden>
-          <svg class="icon" aria-hidden="true"><use href="#i-layers" /></svg>
-          Kết quả
-          <span id="mobile-results-badge" class="count-badge mobile-tab-badge" hidden>0</span>
-        </button>
-      </nav>
-
-      <main class="workspace" data-active-panel="chat" data-history-open="true" data-results-open="false">
-        <div id="sidebar-scrim" class="scrim sidebar-scrim" hidden></div>
-
-        <aside id="conversation-sidebar" class="conversation-sidebar" aria-label="Lịch sử trò chuyện">
-          <header class="conversation-sidebar-header">
-            <h2 class="conversation-sidebar-heading">Cuộc trò chuyện</h2>
-
-            <div class="conversation-sidebar-actions">
-              <button id="sidebar-new-chat-button" class="icon-button" type="button"
-                aria-label="Tạo cuộc trò chuyện mới" title="Cuộc trò chuyện mới">
-                <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
-              </button>
-              <button id="toggle-history-button" class="icon-button history-toggle-button" type="button"
-                aria-label="Thu gọn lịch sử" aria-expanded="true" title="Thu gọn lịch sử">
-                <svg class="icon" aria-hidden="true"><use href="#i-sidebar" /></svg>
-              </button>
-            </div>
-          </header>
-
-          <div class="conversation-history-search-wrap">
-            <svg class="icon" aria-hidden="true"><use href="#i-search" /></svg>
-            <input id="conversation-history-search" class="conversation-history-search" type="search"
-              placeholder="Tìm cuộc trò chuyện" autocomplete="off" aria-label="Tìm trong lịch sử trò chuyện" />
-          </div>
-
-          <div id="conversation-history-empty" class="conversation-history-empty">
-            <strong>Chưa có cuộc trò chuyện</strong>
-            <span>Bắt đầu một cuộc trò chuyện để lưu lại nội dung và kết quả.</span>
-            <button id="history-empty-new-chat" class="btn btn-secondary btn-sm" type="button">
-              Bắt đầu trò chuyện
-            </button>
-          </div>
-
-          <div id="conversation-history-list" class="conversation-history-list"></div>
-
-          <footer class="account-menu sidebar-account-menu">
+          <div class="flow-account">
             <span id="current-user-avatar" class="avatar current-user-avatar" aria-hidden="true">U</span>
-            <span class="current-user-details">
-              <strong>Tài khoản</strong>
-              <span id="current-user-email" class="current-user-email"></span>
-            </span>
-            <button id="logout-button" class="icon-button logout-button" type="button"
+            <span id="current-user-email" class="current-user-email flow-account-email"></span>
+            <button id="logout-button" class="icon-button" type="button"
               aria-label="Đăng xuất" title="Đăng xuất và xóa dữ liệu phiên trên thiết bị này">
               <svg class="icon" aria-hidden="true"><use href="#i-logout" /></svg>
             </button>
-          </footer>
-        </aside>
-
-        <!-- ---------------------------- CHAT ---------------------------- -->
-        <section id="chat-panel" class="chat-panel" aria-label="Trợ lý hội thoại" role="tabpanel">
-          <header class="panel-header chat-panel-header">
-            <div class="panel-heading">
-              <h1>Trợ lý nghề nghiệp</h1>
-              <p>Từ CV đến công việc phù hợp</p>
-            </div>
-            <span id="cv-status-badge" class="cv-status-badge" role="status">Chưa có CV</span>
-          </header>
-
-          <div class="conversation-scroll">
-            <div id="message-list" class="message-list" aria-live="polite" aria-relevant="additions"></div>
-
-            <div id="suggestion-list" class="suggestion-list">
-              <div class="suggestion-heading">
-                <p class="eyebrow">Bắt đầu</p>
-                <h2>Hôm nay bạn muốn tiến thêm bước nào?</h2>
-                <p>Chọn một tác vụ, hoặc mô tả mục tiêu của bạn bằng lời.</p>
-              </div>
-
-              <div class="suggestion-grid">
-                <button type="button" class="suggestion-card" data-action="open-matching">
-                  <span class="suggestion-icon"><svg class="icon" aria-hidden="true"><use href="#i-target" /></svg></span>
-                  <span class="suggestion-copy">
-                    <strong>So khớp CV với JD</strong>
-                    <small>Điểm phù hợp, bằng chứng và kỹ năng còn thiếu</small>
-                  </span>
-                </button>
-
-                <button type="button" class="suggestion-card" data-message="Tìm công việc AI tại Hồ Chí Minh phù hợp với sinh viên mới ra trường, không yêu cầu nhiều kinh nghiệm">
-                  <span class="suggestion-icon"><svg class="icon" aria-hidden="true"><use href="#i-search" /></svg></span>
-                  <span class="suggestion-copy">
-                    <strong>Tìm việc AI cho Fresher</strong>
-                    <small>Tại TP.HCM, không yêu cầu nhiều kinh nghiệm</small>
-                  </span>
-                </button>
-
-                <button type="button" class="suggestion-card" data-message="Phân tích điểm mạnh và điểm cần cải thiện trong CV của tôi">
-                  <span class="suggestion-icon"><svg class="icon" aria-hidden="true"><use href="#i-scan" /></svg></span>
-                  <span class="suggestion-copy">
-                    <strong>Phân tích CV</strong>
-                    <small>Đánh giá nội dung, kỹ năng và đề xuất ưu tiên</small>
-                  </span>
-                </button>
-
-                <button type="button" class="suggestion-card" data-message="Tôi cần học thêm gì để trở thành Data Engineer?">
-                  <span class="suggestion-icon"><svg class="icon" aria-hidden="true"><use href="#i-compass" /></svg></span>
-                  <span class="suggestion-copy">
-                    <strong>Lộ trình kỹ năng</strong>
-                    <small>Ví dụ: trở thành Data Engineer</small>
-                  </span>
-                </button>
-
-                <button type="button" class="suggestion-card" data-action="open-cover-letter">
-                  <span class="suggestion-icon"><svg class="icon" aria-hidden="true"><use href="#i-mail" /></svg></span>
-                  <span class="suggestion-copy">
-                    <strong>Viết thư ứng tuyển</strong>
-                    <small>Bản nháp theo CV và JD, bạn duyệt trước khi hoàn tất</small>
-                  </span>
-                </button>
-              </div>
-            </div>
           </div>
-
-          <footer class="composer-container">
-            <div id="global-error" class="alert alert-danger composer-error" role="alert" hidden></div>
-
-            <dialog id="cv-profile-dialog" class="dialog dialog-lg cv-profile-dialog" aria-labelledby="cv-profile-dialog-title">
-              <form method="dialog" class="dialog-content cv-profile-dialog-content">
-                <header class="dialog-header">
-                  <div>
-                    <h2 id="cv-profile-dialog-title">Kiểm tra thông tin trích xuất</h2>
-                    <p>Kiểm tra và chỉnh sửa thông tin đọc được từ CV. Mục để trống là thông tin hệ thống chưa nhận diện được.</p>
-                  </div>
-                  <button class="icon-button" value="cancel" type="submit" aria-label="Đóng">
-                    <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
-                  </button>
-                </header>
-                <div id="cv-profile-editor" class="dialog-body cv-profile-editor" aria-label="Thông tin trích xuất từ CV"></div>
-                <footer class="dialog-actions cv-profile-dialog-actions">
-                  <button class="btn btn-ghost" value="cancel" type="submit">Hủy</button>
-                  <button id="save-cv-profile-button" class="btn btn-primary" value="default" type="button">Lưu thông tin</button>
-                </footer>
-              </form>
-            </dialog>
-
-            <div class="composer">
-              <section id="job-description-panel" class="job-description-panel" aria-labelledby="job-description-label" hidden>
-                <div class="job-description-header">
-                  <label id="job-description-label" for="job-description-input">
-                    <svg class="icon" aria-hidden="true"><use href="#i-briefcase" /></svg>
-                    Job Description
-                  </label>
-                  <div class="job-description-actions">
-                    <span id="job-description-count" class="job-description-count">0/20.000</span>
-                    <button id="edit-jd-button" class="btn btn-ghost btn-xs" type="button" hidden>Chỉnh JD</button>
-                    <button id="clear-jd-button" class="btn btn-ghost btn-xs" type="button">Xóa JD</button>
-                  </div>
-                </div>
-
-                <div id="job-description-summary" class="job-description-summary" hidden></div>
-
-                <textarea id="job-description-input" class="job-description-input" rows="6" maxlength="20000"
-                  placeholder="Dán mô tả công việc cần so khớp với CV vào đây…" aria-describedby="job-description-help"></textarea>
-
-                <p id="job-description-help" class="field-hint">CV phải được tải lên thành công trước khi xử lý JD.</p>
-              </section>
-
-              <form id="chat-form" class="chat-form">
-                <input id="cv-input" type="file" accept=".pdf,.png,.jpg,.jpeg,application/pdf,image/png,image/jpeg" multiple hidden />
-
-                <div id="selected-cv" class="selected-cv" aria-live="polite" hidden>
-                  <span id="cv-file-type-badge" class="file-type-badge">PDF</span>
-
-                  <div class="selected-cv-content">
-                    <strong id="selected-cv-name"></strong>
-                    <small id="selected-cv-status"></small>
-                    <div id="cv-preview-list" class="cv-preview-list" role="list" aria-label="Các trang CV đã chọn" hidden></div>
-                  </div>
-
-                  <div class="selected-cv-actions">
-                    <button id="add-cv-pages-button" class="btn btn-ghost btn-xs" type="button" aria-label="Thêm ảnh vào CV" hidden>+ Thêm ảnh</button>
-                    <button id="review-cv-button" class="btn btn-ghost btn-xs" type="button" aria-label="Xem và sửa thông tin CV" hidden>Xem &amp; sửa</button>
-                    <button id="remove-cv-button" class="icon-button icon-button-sm" type="button" aria-label="Xóa CV" title="Xóa CV">
-                      <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
-                    </button>
-                  </div>
-                </div>
-
-                <textarea id="message-input" class="message-input" rows="1" maxlength="2000"
-                  placeholder="Nhập yêu cầu tìm việc hoặc câu hỏi nghề nghiệp…" aria-label="Nội dung tin nhắn"></textarea>
-
-                <div class="composer-toolbar">
-                  <div class="composer-tools">
-                    <button id="attach-cv-button" class="tool-button" type="button"
-                      aria-label="Đính kèm CV dạng PDF hoặc ảnh" title="Đính kèm CV (PDF, PNG, JPG · tối đa 10MB)">
-                      <svg class="icon" aria-hidden="true"><use href="#i-paperclip" /></svg>
-                      <span>CV</span>
-                    </button>
-                    <button id="toggle-jd-button" class="tool-button jd-button" type="button"
-                      aria-label="Mở phần nhập Job Description" aria-pressed="false" title="So khớp CV với JD">
-                      <svg class="icon" aria-hidden="true"><use href="#i-briefcase" /></svg>
-                      <span>JD</span>
-                    </button>
-
-                    <div id="composer-actions" class="composer-actions" aria-label="Tác vụ nhanh">
-                      <button type="button" class="chip chip-action" data-message="Tìm công việc phù hợp với CV của tôi">Tìm theo CV</button>
-                      <button type="button" class="chip chip-action" data-message="Tạo kế hoạch cải thiện CV trong 7 ngày">Cải thiện CV</button>
-                      <button type="button" class="chip chip-action" data-action="open-cover-letter">Viết thư</button>
-                    </div>
-                  </div>
-
-                  <button id="send-button" class="send-button" type="submit" aria-label="Gửi tin nhắn" disabled>
-                    <svg class="icon" aria-hidden="true"><use href="#i-arrow-up" /></svg>
-                  </button>
-                </div>
-              </form>
-            </div>
-
-            <p class="ai-warning">Job Search AI có thể mắc lỗi. Hãy kiểm tra lại thông tin quan trọng trước khi ứng tuyển.</p>
-          </footer>
-        </section>
-
-        <!-- --------------------------- RESULTS --------------------------- -->
-        <section id="results-panel" class="results-panel" aria-label="Kết quả" aria-hidden="true" role="tabpanel">
-          <header class="results-header">
-            <div class="results-heading">
-              <button id="back-to-jobs-button" class="btn btn-ghost btn-xs back-to-jobs-button" type="button" hidden>
-                <svg class="icon" aria-hidden="true"><use href="#i-arrow-left" /></svg>
-                Danh sách công việc
-              </button>
-              <p id="results-eyebrow" class="eyebrow">JOB DISCOVERY</p>
-              <h2 id="results-title">Công việc phù hợp</h2>
-            </div>
-
-            <div class="results-header-actions">
-              <label class="select-wrap">
-                <span class="visually-hidden">Sắp xếp công việc</span>
-                <select id="job-sort" class="select select-sm sort-select" aria-label="Sắp xếp công việc" disabled>
-                  <option value="relevance">Phù hợp nhất</option>
-                  <option value="newest">Mới nhất</option>
-                </select>
-              </label>
-
-              <button id="close-results-button" class="icon-button panel-close-button" type="button"
-                aria-label="Đóng khu vực kết quả" title="Đóng kết quả">
-                <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
-              </button>
-            </div>
-          </header>
-
-          <nav id="result-history-tabs" class="result-history-tabs" aria-label="Các kết quả trong cuộc trò chuyện" hidden></nav>
-
-          <section id="results-summary" class="results-summary" hidden>
-            <div class="results-summary-text">
-              <strong id="result-count">0 công việc</strong>
-              <span id="search-strategy"></span>
-            </div>
-            <div id="active-filters" class="filter-list" aria-label="Từ khóa khớp"></div>
-          </section>
-
-          <div id="job-results" class="job-results" tabindex="-1">
-            <section id="results-empty" class="empty-state">
-              <span class="empty-state-icon"><svg class="icon" aria-hidden="true"><use href="#i-search" /></svg></span>
-              <h3>Bắt đầu tìm công việc</h3>
-              <p>Mô tả vị trí, địa điểm, kỹ năng hoặc cấp độ kinh nghiệm bạn mong muốn.</p>
-            </section>
-          </div>
-
-          <nav id="job-pagination" class="job-pagination" aria-label="Phân trang kết quả việc làm" hidden></nav>
-        </section>
-      </main>
-    </div>
-
-    <!-- ============================ OVERLAYS ============================ -->
-    <div id="job-detail-overlay" class="scrim job-detail-overlay" hidden></div>
-
-    <aside id="job-detail-drawer" class="job-detail-drawer" aria-labelledby="job-detail-drawer-title"
-      aria-hidden="true" aria-modal="true" role="dialog" tabindex="-1">
-      <header class="drawer-header">
-        <span id="job-detail-drawer-title" class="eyebrow">Chi tiết công việc</span>
-        <button id="close-job-detail" class="icon-button" type="button" aria-label="Đóng chi tiết công việc">
-          <svg class="icon" aria-hidden="true"><use href="#i-x" /></svg>
-        </button>
+        </div>
       </header>
-      <div id="job-detail-content" class="drawer-content"></div>
-    </aside>
+
+      <div class="chat-layout">
+        <aside id="chat-sidebar" class="chat-sidebar" aria-label="Cuộc trò chuyện">
+          <button id="new-chat-button" class="btn btn-primary btn-block" type="button">
+            <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+            <span>Cuộc trò chuyện mới</span>
+          </button>
+          <h2 class="chat-sidebar-title">Gần đây</h2>
+          <ul id="thread-list" class="thread-list"></ul>
+          <p id="thread-empty" class="thread-empty">Chưa có cuộc trò chuyện nào.</p>
+        </aside>
+        <div id="sidebar-scrim" class="chat-scrim" hidden></div>
+
+        <main class="chat-main">
+          <div id="chat-scroll" class="chat-scroll">
+            <section id="chat-welcome" class="chat-welcome" aria-labelledby="chat-welcome-title">
+              <svg class="chat-welcome-mark" aria-hidden="true"><use href="#brand-mark" /></svg>
+              <h1 id="chat-welcome-title">Mình có thể giúp gì cho hành trình tìm việc của bạn?</h1>
+              <p class="chat-welcome-lede">
+                Cứ nhắn tự nhiên, có thể kèm CV. Hệ thống sẽ tự hiểu bạn cần gì và trả về một câu trả lời hoàn chỉnh.
+              </p>
+            </section>
+
+            <ol id="chat-messages" class="chat-messages" aria-live="polite"></ol>
+          </div>
+
+          <form id="chat-composer" class="chat-composer" novalidate>
+            <div id="composer-error" class="alert alert-danger" role="alert" hidden></div>
+            <div id="composer-attachment" class="composer-attachment" hidden></div>
+            <p id="composer-context" class="composer-context" hidden></p>
+            <div class="composer-box">
+              <button id="attach-button" class="icon-button composer-attach" type="button"
+                aria-label="Đính kèm CV" title="Đính kèm CV (PDF hoặc 1–5 ảnh)">
+                <svg class="icon" aria-hidden="true"><use href="#i-paperclip" /></svg>
+              </button>
+              <input id="cv-file-input" class="visually-hidden" type="file" tabindex="-1"
+                accept="application/pdf,image/png,image/jpeg,.pdf,.png,.jpg,.jpeg" multiple />
+              <label class="visually-hidden" for="composer-input">Tin nhắn cho trợ lý</label>
+              <textarea id="composer-input" class="composer-input" rows="1" maxlength="6000"
+                placeholder="Nhắn cho trợ lý…" title="Enter để gửi, Shift + Enter để xuống dòng"></textarea>
+              <button id="send-button" class="btn btn-primary composer-send" type="submit" aria-label="Gửi" disabled>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow-up" /></svg>
+              </button>
+            </div>
+            <p class="composer-hint">CV: PDF hoặc 1–5 ảnh PNG/JPG, tối đa 10 MB mỗi tệp. Điểm phù hợp không phải xác suất trúng tuyển.</p>
+          </form>
+        </main>
+      </div>
+    </div>
 
     <dialog id="confirm-dialog" class="dialog dialog-sm" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-message">
       <form method="dialog" class="dialog-content">

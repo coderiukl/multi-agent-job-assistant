@@ -300,6 +300,25 @@ class LocalStorageService:
                 message="The stored file could not be deleted.",
             ) from exc
 
+    async def get_stored(self, file_id: str) -> StoredFile | None:
+        """The stored (PDF) file of an uploaded CV, if it still exists."""
+        if not CV_ID_PATTERN.fullmatch(file_id):
+            return None
+
+        path = self._upload_dir / f"{file_id}{PDF_SUFFIX}"
+        try:
+            size = await asyncio.to_thread(lambda: path.stat().st_size)
+        except OSError:
+            return None
+
+        return StoredFile(
+            file_id=file_id,
+            path=path,
+            original_filename=path.name,
+            content_type="application/pdf",
+            size_bytes=size,
+        )
+
     async def delete_by_id(self, file_id: str) -> None:
         if not CV_ID_PATTERN.fullmatch(file_id):
             return

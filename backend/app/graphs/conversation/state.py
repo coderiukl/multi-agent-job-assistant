@@ -3,6 +3,7 @@ from typing import Annotated, TypedDict
 from langchain_core.messages import AnyMessage
 from langgraph.graph.message import add_messages
 
+from app.schemas.agent_protocol import AgentMessage, Handoff
 from app.schemas.career_advice import CareerAdviceResult
 from app.schemas.conversation import (
     ConversationRoute,
@@ -60,6 +61,12 @@ class ConversationState(TypedDict, total=False):
 
     # Workflow
     workflow: WorkflowPlan | None
+
+    # Multi-agent communication (reset every turn). agent_messages is the
+    # shared message log every agent posts to; handoff is the Supervisor's
+    # current assignment, read by the router.
+    agent_messages: list[AgentMessage]
+    handoff: Handoff | None
 
     # Kết quả điều phối
     route: ConversationRoute

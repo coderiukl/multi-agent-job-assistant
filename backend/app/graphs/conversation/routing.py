@@ -1,6 +1,7 @@
 from enum import StrEnum
 
 from app.graphs.conversation.state import ConversationState
+from app.schemas.agent_protocol import AgentName, MessageKind, SupervisorTarget
 from app.schemas.conversation import ConversationRoute
 from app.schemas.conversations_intent import ConversationIntent
 from app.schemas.human_review import HumanReviewAction
@@ -56,32 +57,60 @@ def route_after_intent(state: ConversationState) -> ConversationRoute:
     
     return INTENT_TO_STATE[intent.primary_intent]
 
+SUPERVISOR_NODE = "supervisor"
+
+# Worker node of each agent, per kind of workflow. A single-intent request
+# uses the agent's standalone node (which writes its own reply); a
+# multi-step workflow uses the workflow node (the reply is built at the end).
+SINGLE_AGENT_NODES: dict[SupervisorTarget, str] = {
+    SupervisorTarget.CV_ANALYSIS: "cv_analysis",
+    SupervisorTarget.JOB_SEARCH: "workflow_job_search",
+    SupervisorTarget.JOB_MATCHING: "job_matching",
+    SupervisorTarget.CAREER_ADVICE: "career_advice",
+    SupervisorTarget.COVER_LETTER: "human_review",
+}
+WORKFLOW_AGENT_NODES: dict[SupervisorTarget, str] = {
+    SupervisorTarget.CV_ANALYSIS: "workflow_cv_analysis",
+    SupervisorTarget.JOB_SEARCH: "workflow_job_search",
+    SupervisorTarget.JOB_MATCHING: "workflow_job_matching",
+    SupervisorTarget.CAREER_ADVICE: "workflow_career_advice",
+    SupervisorTarget.COVER_LETTER: "human_review",
+}
+
+
 def route_workflow_start(state: ConversationState) -> str:
+    """After planning: ask for missing input, answer non-business messages
+    directly, or hand every business request to the Supervisor."""
     if state.get("missing_inputs"):
         return "clarification"
 
     workflow = state.get("workflow")
+    if workflow is not None and workflow.steps:
+        return SUPERVISOR_NODE
 
-    if workflow is None or workflow.workflow_type == WorkflowType.SINGLE_AGENT:
-        route = route_after_intent(state)
-        if route != ConversationRoute.JOB_SEARCH:
-            return route.value
-        # Unreachable today (a job-search intent always yields a workflow);
-        # never route to a node that does not exist.
-        return "workflow_response" if workflow is None else "workflow_job_search"
+    return route_after_intent(state).value
 
-    workflow_node_by_step = {
-        WorkflowStep.JOB_SEARCH: "workflow_job_search",
-        WorkflowStep.JOB_MATCHING: "workflow_job_matching",
-        WorkflowStep.CAREER_ADVICE: "workflow_career_advice",
-        WorkflowStep.CV_ANALYSIS: "workflow_cv_analysis",
-        WorkflowStep.COVER_LETTER: "workflow_cover_letter",
-    }
 
-    return workflow_node_by_step.get(
-        workflow.current_step,
-        "workflow_response",
-    )
+def route_after_supervisor(state: ConversationState) -> str:
+    handoff = state.get("handoff")
+    workflow = state.get("workflow")
+    single = workflow is None or workflow.workflow_type == WorkflowType.SINGLE_AGENT
+
+    if handoff is None or handoff.target == SupervisorTarget.FINISH:
+        if not single:
+            return "workflow_response"
+        # A standalone agent already wrote the reply; if none ran, the
+        # workflow response explains that nothing was produced.
+        ran = any(
+            getattr(message, "kind", None) == MessageKind.RESULT
+            and getattr(message, "receiver", None) == AgentName.SUPERVISOR
+            for message in state.get("agent_messages") or []
+        )
+        return "record_assistant_message" if ran else "workflow_response"
+
+    nodes = SINGLE_AGENT_NODES if single else WORKFLOW_AGENT_NODES
+    return nodes[handoff.target]
+
 
 def route_next_workflow_step(state: ConversationState) -> WorkflowRoute:
     workflow = state.get("workflow")

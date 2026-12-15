@@ -2,12 +2,16 @@ import asyncio
 import hashlib
 import json
 import logging
+from collections import Counter
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from langchain_core.messages import AIMessage
 from langgraph.types import interrupt
 
+from app.agents.job_matching_agent import JobMatchReviewer, MatchReviewDecision
 from app.agents.job_search_agent import JobSearchAgent
+from app.agents.supervisor_agent import SupervisorAgent, SupervisorView
 from app.core.exceptions import AppException, ResourceNotFoundException
 from app.graphs.conversation.planning import (
     collect_missing_initial_inputs,
@@ -21,6 +25,13 @@ from app.memory.history import (
     format_conversation_history,
 )
 from app.repositories.cv import CVRepository
+from app.schemas.agent_protocol import (
+    AgentMessage,
+    AgentName,
+    MessageKind,
+    ReportStatus,
+    SupervisorTarget,
+)
 from app.schemas.career_advice import CareerAdviceInput, CareerAdviceResult
 from app.schemas.conversation import (
     ConversationRoute,
@@ -63,6 +74,13 @@ from app.services.cv_analysis import CVAnalysisService
 from app.services.job_matching import JobMatchingService
 from app.services.job_search import HybridJobSearchService
 from app.services.job_search_context import build_job_search_context
+from app.utils.agent_messages import (
+    Outbox,
+    latest_task_for,
+    load_messages,
+    message_by_seq,
+    runs_by_agent,
+)
 from app.utils.serialization import to_json_compatible
 
 logger = logging.getLogger(__name__)
@@ -84,6 +102,23 @@ CV_QUALITY_LABELS: dict[CVQualityLevel, str] = {
 
 WORKFLOW_MATCH_LIMIT = 5
 
+STEP_TO_AGENT: dict[WorkflowStep, AgentName] = {
+    WorkflowStep.CV_ANALYSIS: AgentName.CV_ANALYSIS,
+    WorkflowStep.JOB_SEARCH: AgentName.JOB_SEARCH,
+    WorkflowStep.JOB_MATCHING: AgentName.JOB_MATCHING,
+    WorkflowStep.CAREER_ADVICE: AgentName.CAREER_ADVICE,
+    WorkflowStep.COVER_LETTER: AgentName.COVER_LETTER,
+}
+AGENT_TO_STEP: dict[AgentName, WorkflowStep] = {
+    agent: step for step, agent in STEP_TO_AGENT.items()
+}
+
+# Cover letter warnings the writer can fix by rewriting (the signature is
+# already corrected by the grounding check itself).
+REVISABLE_LETTER_WARNINGS = ("Claim not found", "The letter mentions")
+
+NodeFunction = Callable[[ConversationState], Awaitable[dict[str, Any]]]
+
 
 class ConversationNodes:
     def __init__(
@@ -98,6 +133,12 @@ class ConversationNodes:
         job_matching_service: JobMatchingService,
         workflow_matching_timeout_seconds: float = 180.0,
         job_search_agent: JobSearchAgent | None = None,
+        supervisor: SupervisorAgent | None = None,
+        match_reviewer: JobMatchReviewer | None = None,
+        feedback_enabled: bool = True,
+        low_fit_threshold: float = 60.0,
+        max_feedback_rounds: int = 1,
+        cover_letter_revision_enabled: bool = True,
     ) -> None:
         self._analyzer = analyzer
         self._cv_repository = cv_repository
@@ -110,6 +151,17 @@ class ConversationNodes:
         # When set, workflow job search runs as an agentic loop that may
         # re-search; otherwise it is a single deterministic search.
         self._job_search_agent = job_search_agent
+        # Multi-agent coordination. Without an LLM the Supervisor follows its
+        # deterministic policy; without a reviewer the Job Matching Agent
+        # accepts its results instead of asking for a new search.
+        self._supervisor = supervisor or SupervisorAgent(
+            max_feedback_rounds=max_feedback_rounds
+        )
+        self._match_reviewer = match_reviewer
+        self._feedback_enabled = feedback_enabled
+        self._low_fit_threshold = low_fit_threshold
+        self._max_feedback_rounds = max_feedback_rounds
+        self._cover_letter_revision_enabled = cover_letter_revision_enabled
 
     async def resolve_context(self, state: ConversationState) -> dict[str, Any]:
         cv_id = state.get("cv_id")
@@ -281,7 +333,8 @@ class ConversationNodes:
             job=job,
         )
 
-        result = await self._cover_letter_service.generate(letter_input)
+        outbox = Outbox(state)
+        result = await self._generate_cover_letter(letter_input, outbox)
 
         logger.info(
             "Conversation cover letter completed",
@@ -299,6 +352,7 @@ class ConversationNodes:
             "missing_inputs": [],
             "assistant_message": self._build_cover_letter_message(result),
             "cover_letter_result": result,
+            **outbox.update(),
         }
 
     async def execute_job_matching(self, state: ConversationState) -> dict[str, Any]:
@@ -481,12 +535,28 @@ class ConversationNodes:
             },
         )
 
+        outbox = Outbox(state)
+        planned = [STEP_TO_AGENT[step].value for step in workflow.steps]
+        if planned and not missing_inputs:
+            outbox.post(
+                sender=AgentName.USER,
+                receiver=AgentName.SUPERVISOR,
+                kind=MessageKind.TASK,
+                content=state["message"][:2_000],
+                data={
+                    "intent": state["intent"].primary_intent.value,
+                    "workflow_type": workflow.workflow_type.value,
+                    "initial_plan": planned,
+                },
+            )
+
         return {
             "workflow": workflow,
             "route": route_after_intent(state),
             "missing_inputs": missing_inputs,
             "search_context": search_context,
             "contextual_message": contextual_message,
+            **outbox.update(),
         }
 
     async def execute_workflow_job_matching(
@@ -533,9 +603,30 @@ class ConversationNodes:
         else:
             jobs = [hit.job for hit in search_result.items[:WORKFLOW_MATCH_LIMIT]]
 
+        outbox = Outbox(state)
+        # A second round answers the Job Search Agent's new results: keep the
+        # jobs evaluated in the first round and rank everything together.
+        rerun = self._handoff_request(state, outbox.messages, MessageKind.RESULT)
+
         ranked_matches, outcomes, matching_execution = await self._match_jobs(
             cv_profile=cv_profile, jobs=jobs
         )
+
+        if rerun is not None:
+            ranked_matches, outcomes, matching_execution = self._merge_rounds(
+                state, ranked_matches, outcomes, matching_execution
+            )
+
+        if search_result is not None:
+            await self._review_matches(
+                state,
+                outbox,
+                cv_profile=cv_profile,
+                search_query=search_result.query,
+                ranked_matches=ranked_matches,
+                outcomes=outcomes,
+                execution=matching_execution,
+            )
 
         updated_workflow = advance_workflow(
             workflow,
@@ -557,10 +648,20 @@ class ConversationNodes:
         )
 
         return {
-            "workflow_job_matches": ranked_matches,
+            **outbox.update(),
+            "workflow_job_matches": ranked_matches[:WORKFLOW_MATCH_LIMIT],
             "workflow_job_match_outcomes": outcomes,
             "matching_execution": matching_execution,
             "workflow": updated_workflow,
+            **(
+                {
+                    "recent_jobs": [
+                        item.job for item in ranked_matches[:WORKFLOW_MATCH_LIMIT]
+                    ]
+                }
+                if rerun is not None and ranked_matches
+                else {}
+            ),
             **(
                 self._remember_matches(
                     state, [item.match for item in ranked_matches[:3]]
@@ -675,15 +776,56 @@ class ConversationNodes:
 
         search_context = build_job_search_context(state.get("cv_profile"))
 
+        outbox = Outbox(state)
+        feedback = self._handoff_request(state, outbox.messages, MessageKind.FEEDBACK)
+        evaluated_ids: set[str] = set()
+        if feedback is not None:
+            # The Job Matching Agent asked for a new search: use its query,
+            # keep the user's filters, and do not show it the same jobs again.
+            query = str(feedback.data.get("query") or "").strip()
+            if query:
+                request = request.model_copy(update={"query": query[:500]})
+            evaluated_ids = set(feedback.data.get("evaluated_job_ids") or [])
+
         trace: JobSearchAgentTrace | None = None
 
         if self._job_search_agent is not None:
-            outcome = await self._job_search_agent.run(request, context=search_context)
+            outcome = await self._job_search_agent.run(
+                request,
+                context=search_context,
+                feedback=feedback.content if feedback is not None else None,
+            )
             result = outcome.result
             trace = outcome.trace
         else:
             result = await self._job_search_service.search(
                 request, context=search_context
+            )
+
+        if evaluated_ids:
+            result = result.model_copy(
+                update={
+                    "items": [
+                        hit
+                        for hit in result.items
+                        if hit.job.job_id not in evaluated_ids
+                    ]
+                }
+            )
+
+        if feedback is not None:
+            new_ids = [hit.job.job_id for hit in result.items[:WORKFLOW_MATCH_LIMIT]]
+            outbox.post(
+                sender=AgentName.JOB_SEARCH,
+                receiver=feedback.sender,
+                kind=MessageKind.RESULT,
+                content=(
+                    f"Đã tìm lại theo phản hồi #{feedback.seq} với truy vấn "
+                    f"'{request.query}': {len(new_ids)} việc mới chưa được đánh giá."
+                ),
+                status=ReportStatus.OK if new_ids else ReportStatus.NO_RESULTS,
+                reply_to=feedback.seq,
+                data={"query": request.query, "new_job_ids": new_ids},
             )
 
         updated_workflow = advance_workflow(
@@ -702,6 +844,7 @@ class ConversationNodes:
         )
 
         return {
+            **outbox.update(),
             "job_search_result": result,
             "job_search_trace": trace,
             "workflow": updated_workflow,
@@ -730,11 +873,19 @@ class ConversationNodes:
         if not matching_results:
             matching_results = self._previous_matching_results(state)
 
+        notes = [
+            message.content[:800]
+            for message in load_messages(state.get("agent_messages"))
+            if message.receiver == AgentName.CAREER_ADVICE
+            and message.kind == MessageKind.INFORM
+        ][:10]
+
         advice_input = CareerAdviceInput(
             user_request=self._get_contextual_message(state),
             cv_profile=state.get("cv_profile"),
             matching_results=matching_results,
             matching_execution=state.get("matching_execution"),
+            agent_notes=notes,
         )
 
         result = await self._career_advice_service.advise(advice_input)
@@ -777,6 +928,23 @@ class ConversationNodes:
 
         result = await self._cv_analysis_service.analyze(analysis_input)
 
+        outbox = Outbox(state)
+        if WorkflowStep.CAREER_ADVICE in workflow.steps:
+            weaknesses = [item.finding for item in result.weaknesses[:4]]
+            improvements = [item.suggestion for item in result.improvements[:3]]
+            if weaknesses or improvements:
+                outbox.post(
+                    sender=AgentName.CV_ANALYSIS,
+                    receiver=AgentName.CAREER_ADVICE,
+                    kind=MessageKind.INFORM,
+                    content=(
+                        f"Nhận xét CV (điểm {result.overall_score:.0f}/100). "
+                        f"Điểm yếu: {'; '.join(weaknesses) or 'không có'}. "
+                        f"Nên cải thiện: {'; '.join(improvements) or 'không có'}."
+                    ),
+                    data={"weaknesses": weaknesses, "improvements": improvements},
+                )
+
         updated_workflow = advance_workflow(
             workflow,
             WorkflowStep.CV_ANALYSIS,
@@ -796,6 +964,7 @@ class ConversationNodes:
         return {
             "cv_analysis_result": result,
             "workflow": updated_workflow,
+            **outbox.update(),
         }
 
     async def execute_workflow_cover_letter(
@@ -842,7 +1011,8 @@ class ConversationNodes:
             job=job,
         )
 
-        result = await self._cover_letter_service.generate(letter_input)
+        outbox = Outbox(state)
+        result = await self._generate_cover_letter(letter_input, outbox)
 
         updated_workflow = advance_workflow(
             workflow,
@@ -863,6 +1033,7 @@ class ConversationNodes:
         return {
             "cover_letter_result": result,
             "workflow": updated_workflow,
+            **outbox.update(),
         }
 
     async def build_workflow_response(self, state: ConversationState) -> dict[str, Any]:
@@ -883,6 +1054,10 @@ class ConversationNodes:
 
         if cv_analysis is not None:
             response_sections.append(self._build_cv_analysis_message(cv_analysis))
+
+        collaboration_note = self._build_collaboration_note(state)
+        if collaboration_note and matches:
+            response_sections.append(collaboration_note)
 
         refinement_note = self._build_search_refinement_note(
             state.get("job_search_trace")
@@ -992,10 +1167,18 @@ class ConversationNodes:
         decision = HumanReviewDecision.model_validate(decision_payload)
 
         self._require_review_id(review_id, decision.review_id)
+        outbox = Outbox(state)
         if decision.action == HumanReviewAction.REJECT:
+            outbox.post(
+                sender=AgentName.USER,
+                receiver=AgentName.COVER_LETTER,
+                kind=MessageKind.REJECTION,
+                content=decision.feedback or "Người dùng không muốn tạo thư.",
+            )
             return {
                 "human_review_request": review_request,
                 "human_review_decision": decision,
+                **outbox.update(),
             }
 
         selected_id = decision.selected_job_id or candidates[0]["job_id"]
@@ -1020,11 +1203,24 @@ class ConversationNodes:
             skills=candidate.get("skills", []),
         )
 
+        outbox.post(
+            sender=AgentName.USER,
+            receiver=AgentName.COVER_LETTER,
+            kind=MessageKind.APPROVAL,
+            content=(
+                f"Xác nhận viết thư cho: {selected_job.title or 'công việc đã chọn'}"
+                + (f" tại {selected_job.company}" if selected_job.company else "")
+                + "."
+            ),
+            data={"selected_job_id": selected_id},
+        )
+
         return {
             "human_review_request": review_request,
             "human_review_decision": decision,
             "cover_letter_job": selected_job,
             "cover_letter_instructions": overrides.get("instructions"),
+            **outbox.update(),
         }
 
     async def review_cover_letter_draft(
@@ -1064,10 +1260,26 @@ class ConversationNodes:
                 }
             )
 
+        outbox = Outbox(state)
+        approved = decision.action == HumanReviewAction.APPROVE
+        outbox.post(
+            sender=AgentName.USER,
+            receiver=AgentName.COVER_LETTER,
+            kind=MessageKind.APPROVAL if approved else MessageKind.REJECTION,
+            content=(
+                "Duyệt bản nháp (đã chỉnh sửa)."
+                if approved and decision.edited_draft
+                else "Duyệt bản nháp."
+                if approved
+                else decision.feedback or "Từ chối bản nháp."
+            ),
+        )
+
         return {
             "cover_letter_result": result,
             "cover_letter_draft_review": review_request,
             "cover_letter_draft_decision": decision,
+            **outbox.update(),
         }
 
     async def respond_cover_letter_approved(
@@ -1375,6 +1587,520 @@ class ConversationNodes:
 
         return WorkflowJobMatch(job=job, match=result)
 
+    # ------------------------------------------------------------------
+    # Multi-agent coordination
+    # ------------------------------------------------------------------
+    async def supervise(self, state: ConversationState) -> dict[str, Any]:
+        """Supervisor node: read the message log, hand off or finish."""
+        workflow = state.get("workflow")
+        outbox = Outbox(state)
+        messages = outbox.messages
+        planned = [
+            STEP_TO_AGENT[step]
+            for step in (workflow.steps if workflow is not None else [])
+            if step in STEP_TO_AGENT
+        ]
+        runs = runs_by_agent(messages)
+        handoffs = sum(
+            1
+            for message in messages
+            if message.sender == AgentName.SUPERVISOR
+            and message.kind == MessageKind.TASK
+        )
+
+        decision = await self._supervisor.decide(
+            SupervisorView(
+                user_request=self._get_contextual_message(state),
+                planned=planned,
+                completed=[agent for agent in planned if runs.get(agent)],
+                messages=messages,
+                handoffs=handoffs,
+                runs=runs,
+                feedback_enabled=self._feedback_enabled,
+            )
+        )
+        handoff = decision.handoff
+        data: dict[str, Any] = {
+            "decided_by": handoff.source.value,
+            "reason": handoff.reason,
+        }
+        if decision.declined_requests:
+            data["declined_requests"] = list(decision.declined_requests)
+
+        update: dict[str, Any] = {"handoff": handoff}
+        if handoff.target == SupervisorTarget.FINISH:
+            outbox.post(
+                sender=AgentName.SUPERVISOR,
+                receiver=AgentName.USER,
+                kind=MessageKind.FINAL,
+                content=handoff.reason,
+                data=data,
+            )
+            if workflow is not None:
+                update["workflow"] = workflow.model_copy(
+                    update={"current_step": WorkflowStep.COMPLETED}
+                )
+        else:
+            agent = AgentName(handoff.target.value)
+            outbox.post(
+                sender=AgentName.SUPERVISOR,
+                receiver=agent,
+                kind=MessageKind.TASK,
+                content=handoff.task,
+                reply_to=handoff.request_seq,
+                data=data,
+            )
+            if workflow is not None:
+                update["workflow"] = workflow.model_copy(
+                    update={"current_step": AGENT_TO_STEP[agent]}
+                )
+
+        logger.info(
+            "Supervisor decision",
+            extra={
+                "target": handoff.target.value,
+                "decided_by": handoff.source.value,
+                "llm_called": decision.llm_called,
+                "handoffs": handoffs,
+                "request_seq": handoff.request_seq,
+            },
+        )
+        return {**update, **outbox.update()}
+
+    def as_agent(self, agent: AgentName, node: NodeFunction) -> NodeFunction:
+        """Wrap a worker node so it always reports back to the Supervisor.
+
+        A node that already posted its own result (with a status it judged
+        itself) is left as is; otherwise a result is summarized from the
+        state update.
+        """
+
+        async def run(state: ConversationState) -> dict[str, Any]:
+            before = len(state.get("agent_messages") or [])
+            update = await node(state)
+            outbox = Outbox(
+                {
+                    "agent_messages": update.get(
+                        "agent_messages", state.get("agent_messages")
+                    )
+                }
+            )
+            reported = any(
+                message.sender == agent
+                and message.receiver == AgentName.SUPERVISOR
+                and message.kind == MessageKind.RESULT
+                for message in outbox.messages[before:]
+            )
+            if not reported:
+                content, status, data = self._summarize_report(
+                    agent, {**state, **update}
+                )
+                task = latest_task_for(outbox.messages, agent)
+                outbox.post(
+                    sender=agent,
+                    receiver=AgentName.SUPERVISOR,
+                    kind=MessageKind.RESULT,
+                    content=content,
+                    status=status,
+                    reply_to=task.seq if task is not None else None,
+                    data=data,
+                )
+            return {**update, **outbox.update()}
+
+        run.__name__ = getattr(node, "__name__", agent.value)
+        return run
+
+    @staticmethod
+    def _summarize_report(
+        agent: AgentName, merged: dict[str, Any]
+    ) -> tuple[str, ReportStatus, dict[str, Any]]:
+        missing = merged.get("missing_inputs") or []
+        if merged.get("status") == ConversationStatus.NEEDS_CLARIFICATION and missing:
+            names = ", ".join(to_json_compatible(missing))
+            return (
+                f"Không thể thực hiện vì thiếu dữ liệu: {names}.",
+                ReportStatus.NEEDS_INPUT,
+                {"missing_inputs": to_json_compatible(missing)},
+            )
+
+        if agent == AgentName.CV_ANALYSIS and merged.get("cv_analysis_result"):
+            result = CVAnalysisResult.model_validate(merged["cv_analysis_result"])
+            return (
+                f"Đã đánh giá CV: {result.overall_score:.0f}/100 "
+                f"({CV_QUALITY_LABELS[result.quality_level]}), "
+                f"{len(result.strengths)} điểm mạnh, {len(result.weaknesses)} "
+                f"điểm yếu, {len(result.improvements)} gợi ý cải thiện.",
+                ReportStatus.OK,
+                {
+                    "overall_score": result.overall_score,
+                    "quality_level": result.quality_level.value,
+                },
+            )
+
+        if agent == AgentName.JOB_SEARCH:
+            result = merged.get("job_search_result")
+            if result is None:
+                return "Không có kết quả tìm kiếm.", ReportStatus.FAILED, {}
+            result = JobSearchResult.model_validate(result)
+            trace = merged.get("job_search_trace")
+            attempts = (
+                len(JobSearchAgentTrace.model_validate(trace).attempts) if trace else 1
+            )
+            titles = [hit.job.title for hit in result.items[:3]]
+            data = {
+                "query": result.query,
+                "total": result.total,
+                "returned": len(result.items),
+                "search_attempts": attempts,
+                "top_titles": titles,
+            }
+            if not result.items:
+                return (
+                    f"Không tìm thấy việc phù hợp sau {attempts} lần tìm.",
+                    ReportStatus.NO_RESULTS,
+                    data,
+                )
+            retry = (
+                f" Agent đã tự tìm lại, tổng {attempts} lần." if attempts > 1 else ""
+            )
+            return (
+                f"Tìm được {result.total} việc, trả về {len(result.items)}; "
+                f"đứng đầu: {'; '.join(titles)}.{retry}",
+                ReportStatus.OK,
+                data,
+            )
+
+        if agent == AgentName.JOB_MATCHING:
+            matches = merged.get("workflow_job_matches") or []
+            direct = merged.get("job_matching_result")
+            if matches:
+                best = WorkflowJobMatch.model_validate(matches[0])
+                return (
+                    f"Đã so khớp {len(matches)} việc; cao nhất "
+                    f"{best.match.overall_score:.0f}/100 ({best.job.title}).",
+                    ReportStatus.OK,
+                    {"best_score": best.match.overall_score, "evaluated": len(matches)},
+                )
+            if direct is not None:
+                result = JobMatchingResult.model_validate(direct)
+                return (
+                    f"Đã so khớp CV với JD: {result.overall_score:.0f}/100.",
+                    ReportStatus.OK,
+                    {"best_score": result.overall_score},
+                )
+            return "Không có công việc nào được so khớp.", ReportStatus.NO_RESULTS, {}
+
+        if agent == AgentName.CAREER_ADVICE and merged.get("career_advice_result"):
+            result = CareerAdviceResult.model_validate(merged["career_advice_result"])
+            roles = [role.role_title for role in result.recommended_roles[:3]]
+            return (
+                f"Đã tư vấn hướng '{result.career_goal}'; vai trò gợi ý: "
+                f"{', '.join(roles) or 'không có'}; kỹ năng ưu tiên: "
+                f"{', '.join(result.top_priority_skills) or 'không có'}.",
+                ReportStatus.OK,
+                {
+                    "recommended_roles": roles,
+                    "top_priority_skills": result.top_priority_skills,
+                },
+            )
+
+        if agent == AgentName.COVER_LETTER and merged.get("cover_letter_result"):
+            result = CoverLetterResult.model_validate(merged["cover_letter_result"])
+            warnings = len(result.grounding_warnings)
+            return (
+                f"Đã viết thư {result.word_count} từ, {warnings} cảnh báo căn cứ "
+                "CV; chờ người dùng duyệt.",
+                ReportStatus.LOW_QUALITY if warnings else ReportStatus.OK,
+                {"word_count": result.word_count, "warnings": warnings},
+            )
+
+        return "Đã hoàn thành nhiệm vụ.", ReportStatus.OK, {}
+
+    @staticmethod
+    def _handoff_request(
+        state: ConversationState,
+        messages: list[AgentMessage],
+        kind: MessageKind,
+    ) -> AgentMessage | None:
+        """The peer message the Supervisor's current handoff acts on."""
+        handoff = state.get("handoff")
+        if handoff is None:
+            return None
+        request = message_by_seq(messages, handoff.request_seq)
+        if request is None or request.kind != kind:
+            return None
+        return request
+
+    @staticmethod
+    def _merge_rounds(
+        state: ConversationState,
+        ranked_matches: list[WorkflowJobMatch],
+        outcomes: list[WorkflowJobMatchOutcome],
+        execution: MatchingExecutionSummary,
+    ) -> tuple[
+        list[WorkflowJobMatch], list[WorkflowJobMatchOutcome], MatchingExecutionSummary
+    ]:
+        previous_matches = [
+            WorkflowJobMatch.model_validate(item)
+            for item in state.get("workflow_job_matches") or []
+        ]
+        previous_outcomes = [
+            WorkflowJobMatchOutcome.model_validate(item)
+            for item in state.get("workflow_job_match_outcomes") or []
+        ]
+        seen = {item.job.job_id for item in ranked_matches}
+        merged = ranked_matches + [
+            item for item in previous_matches if item.job.job_id not in seen
+        ]
+        merged.sort(key=lambda item: item.match.overall_score, reverse=True)
+        all_outcomes = previous_outcomes + outcomes
+
+        def count(status: WorkflowJobMatchStatus) -> int:
+            return sum(outcome.status == status for outcome in all_outcomes)
+
+        succeeded = count(WorkflowJobMatchStatus.SUCCESS)
+        failed = count(WorkflowJobMatchStatus.FAILED)
+        skipped = count(WorkflowJobMatchStatus.SKIPPED)
+        total = len(all_outcomes)
+        if total == 0:
+            status = WorkflowExecutionStatus.NO_RESULTS
+        elif succeeded == total:
+            status = WorkflowExecutionStatus.SUCCESS
+        elif succeeded:
+            status = WorkflowExecutionStatus.PARTIAL_SUCCESS
+        else:
+            status = WorkflowExecutionStatus.FAILED
+        return (
+            merged,
+            all_outcomes,
+            MatchingExecutionSummary(
+                status=status,
+                total=total,
+                succeeded=succeeded,
+                failed=failed,
+                skipped=skipped,
+            ),
+        )
+
+    async def _review_matches(
+        self,
+        state: ConversationState,
+        outbox: Outbox,
+        *,
+        cv_profile: Any,
+        search_query: str,
+        ranked_matches: list[WorkflowJobMatch],
+        outcomes: list[WorkflowJobMatchOutcome],
+        execution: MatchingExecutionSummary,
+    ) -> None:
+        """The Job Matching Agent judges its own results.
+
+        When the best fit is below the threshold and the Job Search Agent
+        still has a feedback round left, the review LLM decides whether to
+        send it feedback (``RequestNewJobSearch``) or to keep the results.
+        The agent then reports to the Supervisor with the status it judged.
+        """
+        best = ranked_matches[0].match.overall_score if ranked_matches else None
+        runs = runs_by_agent(outbox.messages)
+        search_runs = runs.get(AgentName.JOB_SEARCH, 0)
+        can_request = (
+            self._feedback_enabled
+            and search_runs <= self._max_feedback_rounds
+            and execution.status != WorkflowExecutionStatus.FAILED
+        )
+        low_fit = best is None or best < self._low_fit_threshold
+        decision: MatchReviewDecision | None = None
+
+        if not low_fit:
+            reason = (
+                f"Điểm cao nhất {best:.0f} đạt ngưỡng {self._low_fit_threshold:.0f}: "
+                "chấp nhận kết quả."
+            )
+            status = ReportStatus.OK
+        elif not can_request:
+            reason = (
+                "Độ phù hợp thấp nhưng không còn lượt yêu cầu tìm lại: giữ kết quả."
+                if self._feedback_enabled
+                else "Độ phù hợp thấp; vòng phản hồi đang tắt: giữ kết quả."
+            )
+            status = (
+                ReportStatus.NO_RESULTS if best is None else ReportStatus.LOW_QUALITY
+            )
+        else:
+            if self._match_reviewer is not None:
+                decision = await self._match_reviewer.review(
+                    user_request=self._get_contextual_message(state),
+                    search_query=search_query,
+                    candidate=build_job_search_context(cv_profile),
+                    matches=[(item.job, item.match) for item in ranked_matches],
+                    best_score=best,
+                    threshold=self._low_fit_threshold,
+                )
+            if decision is None:
+                decision = MatchReviewDecision(
+                    request_new_search=False,
+                    reason="Không có bước đánh giá LLM: giữ kết quả hiện có.",
+                )
+            reason = decision.reason
+            status = (
+                ReportStatus.NO_RESULTS if best is None else ReportStatus.LOW_QUALITY
+            )
+
+            if decision.request_new_search and decision.query:
+                evaluated = [o.job.job_id for o in outcomes]
+                feedback = outbox.post(
+                    sender=AgentName.JOB_MATCHING,
+                    receiver=AgentName.JOB_SEARCH,
+                    kind=MessageKind.FEEDBACK,
+                    content=decision.reason,
+                    status=status,
+                    data={
+                        "query": decision.query,
+                        "best_score": best,
+                        "threshold": self._low_fit_threshold,
+                        "evaluated_job_ids": evaluated,
+                        "decided_by": decision.source,
+                    },
+                )
+                reason = (
+                    f"Độ phù hợp thấp: đã gửi phản hồi #{feedback.seq} yêu cầu "
+                    f"tìm lại với truy vấn '{decision.query}'."
+                )
+
+        workflow = state.get("workflow")
+        requested = decision is not None and decision.request_new_search
+        if (
+            not requested
+            and ranked_matches
+            and workflow is not None
+            and WorkflowStep.CAREER_ADVICE in workflow.steps
+        ):
+            gaps = Counter(
+                gap
+                for item in ranked_matches[:3]
+                for gap in item.match.gaps[:5]
+            )
+            common = [gap for gap, _ in gaps.most_common(5)]
+            if common:
+                outbox.post(
+                    sender=AgentName.JOB_MATCHING,
+                    receiver=AgentName.CAREER_ADVICE,
+                    kind=MessageKind.INFORM,
+                    content=(
+                        "Khoảng trống lặp lại trong các việc phù hợp nhất: "
+                        + "; ".join(common)
+                    ),
+                    data={"common_gaps": common},
+                )
+
+        task = latest_task_for(outbox.messages, AgentName.JOB_MATCHING)
+        best_title = ranked_matches[0].job.title if ranked_matches else None
+        summary = (
+            f"Đã so khớp {execution.succeeded}/{execution.total} việc; cao nhất "
+            f"{best:.0f}/100 ({best_title}). "
+            if best is not None
+            else "Không có việc nào để so khớp. "
+        )
+        outbox.post(
+            sender=AgentName.JOB_MATCHING,
+            receiver=AgentName.SUPERVISOR,
+            kind=MessageKind.RESULT,
+            content=f"{summary}{reason}",
+            status=status,
+            reply_to=task.seq if task is not None else None,
+            data={
+                "best_score": best,
+                "evaluated": execution.total,
+                "succeeded": execution.succeeded,
+                "threshold": self._low_fit_threshold,
+                "requested_new_search": requested,
+                "review_source": decision.source if decision else "rule",
+            },
+        )
+
+    async def _generate_cover_letter(
+        self, letter_input: CoverLetterInput, outbox: Outbox
+    ) -> CoverLetterResult:
+        """Write, check against the CV, and rewrite once if needed."""
+        result = await self._cover_letter_service.generate(letter_input)
+        issues = [
+            warning
+            for warning in result.grounding_warnings
+            if warning.startswith(REVISABLE_LETTER_WARNINGS)
+        ]
+        if not (self._cover_letter_revision_enabled and issues):
+            return result
+
+        review = outbox.post(
+            sender=AgentName.COVER_LETTER,
+            receiver=AgentName.COVER_LETTER,
+            kind=MessageKind.FEEDBACK,
+            content=(
+                "Tự kiểm tra bản nháp với CV phát hiện thông tin không có căn cứ: "
+                + "; ".join(issues[:4])
+                + ". Viết lại, chỉ dùng thông tin có trong CV."
+            ),
+            status=ReportStatus.LOW_QUALITY,
+            data={"issues": issues[:10]},
+        )
+        note = (
+            "Revision note: a previous draft made claims that the CV does not "
+            "support: " + "; ".join(issues[:4]) + ". Rewrite the letter using "
+            "only facts present in the CV."
+        )
+        revised_input = letter_input.model_copy(
+            update={"user_request": f"{note}\n\n{letter_input.user_request}"[:2_000]}
+        )
+        try:
+            revised = await self._cover_letter_service.generate(revised_input)
+        except AppException:
+            return result
+
+        better = len(revised.grounding_warnings) < len(result.grounding_warnings)
+        outbox.post(
+            sender=AgentName.COVER_LETTER,
+            receiver=AgentName.COVER_LETTER,
+            kind=MessageKind.RESULT,
+            content=(
+                f"Bản viết lại còn {len(revised.grounding_warnings)} cảnh báo "
+                f"(trước: {len(result.grounding_warnings)}): "
+                + ("dùng bản viết lại." if better else "giữ bản đầu.")
+            ),
+            reply_to=review.seq,
+            data={"kept": "revised" if better else "first"},
+        )
+        return revised if better else result
+
+    def _build_collaboration_note(self, state: ConversationState) -> str | None:
+        """Tell the user when agents changed the plan through feedback."""
+        messages = load_messages(state.get("agent_messages"))
+        feedback = next(
+            (
+                message
+                for message in messages
+                if message.kind == MessageKind.FEEDBACK
+                and message.sender == AgentName.JOB_MATCHING
+                and message.receiver == AgentName.JOB_SEARCH
+            ),
+            None,
+        )
+        if feedback is None:
+            return None
+        acted = any(
+            message.sender == AgentName.SUPERVISOR
+            and message.reply_to == feedback.seq
+            for message in messages
+        )
+        if not acted:
+            return None
+        best = feedback.data.get("best_score")
+        score = f" (cao nhất {best:.0f}/100)" if isinstance(best, (int, float)) else ""
+        return (
+            f"Các công việc tìm được ở lần đầu phù hợp thấp với CV{score}, nên "
+            "agent so khớp đã yêu cầu agent tìm kiếm tìm lại với truy vấn "
+            f"\"{feedback.data.get('query')}\". Kết quả dưới đây gộp cả hai lần tìm."
+        )
+
     async def prepare_turn(self, state: ConversationState) -> dict[str, Any]:
         message = state["message"]
         messages = state.get("messages", [])
@@ -1403,6 +2129,8 @@ class ConversationNodes:
             "conversation_history": conversation_history,
             "contextual_message": contextual_message,
             "workflow": None,
+            "agent_messages": [],
+            "handoff": None,
             "missing_inputs": [],
             "cv_profile": None,
             "has_cv": False,
@@ -1481,6 +2209,9 @@ class ConversationNodes:
         )
         result["matching_execution"] = to_json_compatible(
             state.get("matching_execution")
+        )
+        result["agent_messages"] = to_json_compatible(
+            state.get("agent_messages", [])
         )
 
         return result

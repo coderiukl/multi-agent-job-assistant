@@ -140,6 +140,50 @@ def _fold_text(value: str) -> str:
     return folded.replace("đ", "d")
 
 
+_NON_WORD_PATTERN = re.compile(r"[\W_]+")
+_WORD_PATTERN = re.compile(r"[a-z0-9]+")
+# Share of a parsed value's words that its provenance excerpt must contain
+# before the excerpt may stand in for the value.
+MIN_EXCERPT_AGREEMENT = 0.5
+
+
+def _squash(value: str) -> str:
+    return _NON_WORD_PATTERN.sub("", unicodedata.normalize("NFKC", value).casefold())
+
+
+def _content_words(value: str) -> set[str]:
+    return {word for word in _WORD_PATTERN.findall(_fold_text(value)) if len(word) >= 3}
+
+
+def _cited_text(
+    value: str | None, provenance: dict[str, str], *paths: str
+) -> str | None:
+    """Return the CV's own words for a parsed value.
+
+    The parser may reword a line ("Executing SQL queries..." becomes
+    "Executed SQL queries..."), and the agent cites catalog text, so a
+    reworded value is not a quote from the CV. When the value already occurs
+    in its provenance excerpt it is kept, being short and verbatim; otherwise
+    the excerpt replaces it, provided the excerpt is about the same thing.
+    The agreement check also ignores provenance left stale by a profile edit.
+    """
+    if not value:
+        return value
+    excerpt = next((provenance[path] for path in paths if path in provenance), None)
+    if not excerpt:
+        return value
+
+    squashed_value = _squash(value)
+    if squashed_value and squashed_value in _squash(excerpt):
+        return value
+
+    value_words = _content_words(value)
+    if not value_words:
+        return value
+    agreement = len(value_words & _content_words(excerpt)) / len(value_words)
+    return excerpt if agreement >= MIN_EXCERPT_AGREEMENT else value
+
+
 def _unique_text(values: Iterable[str | None]) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
@@ -361,8 +405,16 @@ def build_cv_evidence_catalog(
             )
         )
 
+    provenance: dict[str, str] = {}
+    for evidence in profile.provenance:
+        provenance.setdefault(evidence.field_path, evidence.source_text)
+
+    def cite(value: str | None, *paths: str) -> str:
+        return _cited_text(value, provenance, *paths) or ""
+
     for index, skill in enumerate(profile.skills):
-        candidates.append((MatchDimension.TECHNICAL_SKILLS, f"skills[{index}]", skill))
+        path = f"skills[{index}]"
+        candidates.append((MatchDimension.TECHNICAL_SKILLS, path, cite(skill, path)))
 
     for index, item in enumerate(profile.work_experiences):
         prefix = f"work_experiences[{index}]"
@@ -370,7 +422,7 @@ def build_cv_evidence_catalog(
             (
                 MatchDimension.EXPERIENCE,
                 f"{prefix}.job_title",
-                item.job_title or "",
+                cite(item.job_title, f"{prefix}.job_title"),
             )
         )
         for field_name, values in (
@@ -378,21 +430,21 @@ def build_cv_evidence_catalog(
             ("achievements", item.achievements),
         ):
             for value_index, value in enumerate(values):
-                candidates.append(
-                    (
-                        MatchDimension.EXPERIENCE,
-                        f"{prefix}.{field_name}[{value_index}]",
-                        value,
-                    )
-                )
+                path = f"{prefix}.{field_name}[{value_index}]"
+                candidates.append((MatchDimension.EXPERIENCE, path, cite(value, path)))
 
     for index, item in enumerate(profile.educations):
+        prefix = f"educations[{index}]"
         text = " - ".join(
             value
-            for value in (item.degree, item.field_of_study, item.institution)
+            for value in (
+                cite(item.degree, f"{prefix}.degree", prefix),
+                cite(item.field_of_study, f"{prefix}.field_of_study", prefix),
+                cite(item.institution, f"{prefix}.institution", prefix),
+            )
             if value
         )
-        candidates.append((MatchDimension.EDUCATION, f"educations[{index}]", text))
+        candidates.append((MatchDimension.EDUCATION, prefix, text))
 
     for index, item in enumerate(profile.projects):
         prefix = f"projects[{index}]"
@@ -400,7 +452,14 @@ def build_cv_evidence_catalog(
             (
                 MatchDimension.PROJECTS,
                 prefix,
-                " - ".join(value for value in (item.name, item.description) if value),
+                " - ".join(
+                    value
+                    for value in (
+                        cite(item.name, f"{prefix}.name"),
+                        cite(item.description, f"{prefix}.description", prefix),
+                    )
+                    if value
+                ),
             )
         )
         for technology_index, technology in enumerate(item.technologies):
@@ -413,20 +472,30 @@ def build_cv_evidence_catalog(
             )
 
     for index, item in enumerate(profile.certifications):
+        path = f"certifications[{index}]"
         candidates.append(
             (
                 MatchDimension.LANGUAGES_AND_CERTIFICATIONS,
-                f"certifications[{index}]",
-                " - ".join(value for value in (item.name, item.issuer) if value),
+                path,
+                cite(
+                    " - ".join(value for value in (item.name, item.issuer) if value),
+                    path,
+                ),
             )
         )
 
     for index, item in enumerate(profile.languages):
+        path = f"languages[{index}]"
         candidates.append(
             (
                 MatchDimension.LANGUAGES_AND_CERTIFICATIONS,
-                f"languages[{index}]",
-                " - ".join(value for value in (item.name, item.proficiency) if value),
+                path,
+                cite(
+                    " - ".join(
+                        value for value in (item.name, item.proficiency) if value
+                    ),
+                    path,
+                ),
             )
         )
 

@@ -10,6 +10,7 @@ if TYPE_CHECKING:
     from app.repositories.conversation_turn import ConversationTurnRepository
     from app.repositories.cv import CVRepository
     from app.repositories.ownership import OwnershipRepository
+    from app.services.recommendation import RecommendationRunService
     from app.services.storage import StorageService
 
 
@@ -25,6 +26,7 @@ class CVDataLifecycleService:
         profiles: CVRepository,
         storage: StorageService,
         checkpointer: BaseCheckpointSaver,
+        recommendation_runs: RecommendationRunService | None = None,
     ) -> None:
         self._user_id = user_id
         self._ownership = ownership
@@ -32,6 +34,7 @@ class CVDataLifecycleService:
         self._profiles = profiles
         self._storage = storage
         self._checkpointer = checkpointer
+        self._recommendation_runs = recommendation_runs
 
     async def delete(self, cv_id: str) -> list[UUID]:
         await self._ownership.require_cv(
@@ -47,6 +50,12 @@ class CVDataLifecycleService:
         for thread_id in affected_threads:
             await self._turns.delete_for_thread(thread_id)
             await self._checkpointer.adelete_thread(str(thread_id))
+
+        # Recommendation runs hold data derived from this CV.
+        if self._recommendation_runs is not None:
+            await self._recommendation_runs.delete_for_cv(
+                user_id=self._user_id, cv_id=cv_id
+            )
 
         cleanup_results = await asyncio.gather(
             self._profiles.delete(cv_id),

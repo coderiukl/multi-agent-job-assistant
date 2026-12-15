@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
+from app.schemas.agent_protocol import AgentMessage
 from app.schemas.career_advice import CareerAdviceResult
 from app.schemas.conversation_search_context import ConversationSearchContext
 from app.schemas.conversations_intent import IntentAnalysisResult
@@ -106,6 +107,9 @@ class ConversationResponseData(BaseModel):
         default_factory=list
     )
     matching_execution: MatchingExecutionSummary | None = None
+    # Communication log of the agents for this turn (Supervisor tasks,
+    # worker results, feedback between workers, human approvals).
+    agent_messages: list[AgentMessage] = Field(default_factory=list)
 
     human_review: HumanReviewRequest | None = None
     search_context: ConversationSearchContext = Field(

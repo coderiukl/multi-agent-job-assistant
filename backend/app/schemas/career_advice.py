@@ -35,6 +35,9 @@ class CareerAdviceInput(CareerAdviceSchema):
         default_factory=list, max_length=3
     )
     matching_execution: MatchingExecutionSummary | None = None
+    # Notes other agents addressed to the Career Advice Agent this turn
+    # (CV analysis findings, gaps shared across matched jobs).
+    agent_notes: list[str] = Field(default_factory=list, max_length=10)
 
     @field_validator("user_request")
     @classmethod

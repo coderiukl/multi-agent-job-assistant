@@ -8,6 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.dependencies import (
     close_job_search_resources,
     start_conversation_memory_resources,
+    warm_up_job_embeddings,
 )
 from app.api.router import create_api_router
 from app.core.config import get_settings
@@ -27,6 +28,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.settings = settings
 
     await start_conversation_memory_resources()
+
+    if settings.environment != "testing":
+        warm_up_job_embeddings()
 
     logger.info(
         "Application started: %s version=%s environment=%s",

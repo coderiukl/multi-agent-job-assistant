@@ -36,10 +36,17 @@ export function summarizeTurnForMessage(conversation) {
   };
 }
 
-export function appendMessage(messageList, { role, text, context = null, result = null }) {
+export function appendMessage(
+  messageList,
+  { role, text, context = null, result = null, placeholder = false },
+) {
   const article = document.createElement("article");
 
   article.className = `message ${role}-message`;
+
+  if (placeholder) {
+    article.dataset.placeholder = "true";
+  }
 
   const body = document.createElement("div");
   body.className = "message-body";

@@ -60,9 +60,17 @@ class CVFieldProvenance(CVSchema):
     """Trace one important parsed value back to the uploaded document."""
 
     field_path: str = Field(
-        pattern=r"^(skills|work_experiences|educations)\[\d+\](?:\.[a-z_]+)?$",
+        pattern=(
+            r"^(?:skills\[\d+\]"
+            r"|work_experiences\[\d+\](?:\.(?:responsibilities|achievements)\[\d+\]"
+            r"|\.[a-z_]+)?"
+            r"|(?:educations|projects)\[\d+\](?:\.[a-z_]+)?"
+            r"|(?:certifications|languages)\[\d+\])$"
+        ),
         description=(
-            "JSON-style path to a skill, work experience, or education value."
+            "JSON-style path to a skill, work experience (or one of its "
+            "responsibilities/achievements), education, project, "
+            "certification, or language value."
         ),
     )
     page_number: int = Field(ge=1)

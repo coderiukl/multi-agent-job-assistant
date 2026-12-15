@@ -76,3 +76,13 @@ Observation of attempt 1 (the user's request as given; "filters" are the
 filters the engine applied):
 {observation}
 """.strip()
+
+
+JOB_SEARCH_FEEDBACK_TEMPLATE = """
+Feedback from the Job Matching Agent about an earlier search in this turn
+(the query above was rewritten from it; the jobs it already evaluated are
+removed from what the user sees):
+{feedback}
+
+Judge the new results against this feedback as well as the user's request.
+""".strip()

@@ -69,6 +69,29 @@ class Settings(BaseSettings):
     job_search_agent_enabled: bool = True
     job_search_agent_max_searches: int = Field(default=3, ge=1, le=5)
 
+    # Multi-agent coordination (Supervisor + feedback between agents).
+    # llm_on_event: the Supervisor LLM decides when a worker raises a request
+    # or reports a problem; llm_always: after every report; rules: never.
+    multi_agent_supervisor_mode: Literal["llm_on_event", "llm_always", "rules"] = (
+        "llm_on_event"
+    )
+    multi_agent_max_handoffs: int = Field(default=8, ge=1, le=20)
+    multi_agent_feedback_enabled: bool = True
+    multi_agent_max_feedback_rounds: int = Field(default=1, ge=0, le=3)
+    multi_agent_low_fit_threshold: float = Field(default=60.0, ge=0.0, le=100.0)
+    multi_agent_cover_letter_revision: bool = True
+
+    # CV -> job recommendation workflow: Orchestrator, worker agents and a
+    # Reviewer that can send work back (at most max_revisions per agent).
+    recommendation_max_matches: int = Field(default=5, ge=1, le=10)
+    recommendation_min_usable_jds: int = Field(default=3, ge=1, le=10)
+    recommendation_max_revisions: int = Field(default=1, ge=0, le=3)
+    recommendation_search_page_size: int = Field(default=10, ge=1, le=50)
+    recommendation_reviewer_mode: Literal["llm_always", "llm_on_issue", "rules"] = (
+        "llm_always"
+    )
+    recommendation_run_timeout_seconds: float = Field(default=900.0, gt=0, le=3600)
+
     openai_api_key: str | None = Field(default=None, repr=False)
     openai_base_url: str | None = Field(default=None, repr=False)
 

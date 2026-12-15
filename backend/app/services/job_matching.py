@@ -113,7 +113,15 @@ class JobMatchingService:
         self._cache_lock = asyncio.Lock()
         self._validate_weights()
 
-    async def match(self, matching_input: JobMatchingInput) -> JobMatchingResult:
+    async def match(
+        self, matching_input: JobMatchingInput, *, feedback: str | None = None
+    ) -> JobMatchingResult:
+        """Match one CV/job pair.
+
+        ``feedback`` (from the Reviewer Agent) forces a fresh assessment that
+        takes the feedback into account; the new result replaces the cached
+        one.
+        """
         prepared_input = matching_input.model_copy(
             update={
                 "requirements": build_job_requirements(matching_input.job),
@@ -123,6 +131,12 @@ class JobMatchingService:
             }
         )
         cache_key = self._build_cache_key(prepared_input)
+
+        if feedback:
+            result = await self._match_uncached(prepared_input, feedback=feedback)
+            async with self._cache_lock:
+                self._store(cache_key, result)
+            return result
 
         async with self._cache_lock:
             cached = self._cache.get(cache_key)
@@ -140,10 +154,7 @@ class JobMatchingService:
         try:
             result = await asyncio.shield(task)
             async with self._cache_lock:
-                self._cache[cache_key] = result
-                self._cache.move_to_end(cache_key)
-                while len(self._cache) > self._cache_size:
-                    self._cache.popitem(last=False)
+                self._store(cache_key, result)
             return result
         finally:
             async with self._cache_lock:
@@ -156,10 +167,21 @@ class JobMatchingService:
                 else:
                     self._inflight_waiters[cache_key] = remaining
 
+    def _store(self, cache_key: str, result: JobMatchingResult) -> None:
+        """Cache a result; the caller holds ``_cache_lock``."""
+        self._cache[cache_key] = result
+        self._cache.move_to_end(cache_key)
+        while len(self._cache) > self._cache_size:
+            self._cache.popitem(last=False)
+
     async def _match_uncached(
-        self, matching_input: JobMatchingInput
+        self, matching_input: JobMatchingInput, *, feedback: str | None = None
     ) -> JobMatchingResult:
-        assessment = await self._agent.assess(matching_input)
+        assessment = (
+            await self._agent.assess(matching_input, feedback=feedback)
+            if feedback
+            else await self._agent.assess(matching_input)
+        )
         assessment = self._resolve_evidence(assessment, matching_input)
         assessment = self._apply_years_check(assessment, matching_input)
 

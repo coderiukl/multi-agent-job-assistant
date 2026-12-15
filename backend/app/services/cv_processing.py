@@ -74,10 +74,34 @@ class CVProcessingService:
         )
         return result
 
+    async def parse_stored(
+        self, stored_file: StoredFile, *, feedback: str | None = None
+    ) -> CVProfile:
+        """Read a stored CV again and return a fresh profile without saving it.
+
+        Used by the CV Parser Agent when the Reviewer Agent finds the saved
+        profile incomplete: the caller decides whether the new profile is
+        better before replacing the saved one.
+        """
+        ingestion = await self._ingestion_service.ingest_stored(stored_file)
+        return await self._build_profile(ingestion, feedback=feedback)
+
     async def _process_ingestion(
         self,
         ingestion: CVIngestionResult,
     ) -> CVProcessingResult:
+        profile = await self._build_profile(ingestion)
+        await self._cv_repository.save(
+            cv_id=ingestion.stored_file.file_id, profile=profile
+        )
+        return CVProcessingResult(ingestion=ingestion, profile=profile)
+
+    async def _build_profile(
+        self,
+        ingestion: CVIngestionResult,
+        *,
+        feedback: str | None = None,
+    ) -> CVProfile:
         stored_file = ingestion.stored_file
         parser_text = "\n\n".join(
             (
@@ -88,7 +112,11 @@ class CVProcessingService:
             for page in ingestion.merged_text.pages
             if page.text
         )
-        profile = await self._parser_agent.parse(parser_text)
+        profile = (
+            await self._parser_agent.parse(parser_text, feedback=feedback)
+            if feedback
+            else await self._parser_agent.parse(parser_text)
+        )
 
         method_by_page = {
             page.page_number: page.method for page in ingestion.merged_text.pages
@@ -164,9 +192,7 @@ class CVProcessingService:
             }
         )
 
-        await self._cv_repository.save(cv_id=stored_file.file_id, profile=profile)
-
-        return CVProcessingResult(ingestion=ingestion, profile=profile)
+        return profile
 
     @staticmethod
     def _normalize_evidence(text: str) -> str:

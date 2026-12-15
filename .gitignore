@@ -83,3 +83,8 @@ dbt/.venv/
 dbt/job_analytics/.user.yml
 
 docs/
+# Excluded from repo
+images/
+backend/evals/
+backend/tests/
+frontend/tests/

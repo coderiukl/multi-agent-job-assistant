@@ -29,6 +29,7 @@ from langchain_core.runnables import Runnable
 from pydantic import ValidationError
 
 from app.prompts.job_search_agent import (
+    JOB_SEARCH_FEEDBACK_TEMPLATE,
     JOB_SEARCH_REACT_SYSTEM_PROMPT,
     JOB_SEARCH_REACT_TASK_TEMPLATE,
 )
@@ -91,8 +92,18 @@ class JobSearchAgent:
         self._max_searches = max_searches
 
     async def run(
-        self, request: JobSearchRequest, *, context: JobSearchContext | None = None
+        self,
+        request: JobSearchRequest,
+        *,
+        context: JobSearchContext | None = None,
+        feedback: str | None = None,
     ) -> JobSearchAgentOutcome:
+        """Search, observe, and decide whether to search again.
+
+        ``feedback`` is a message from another agent (the Job Matching Agent)
+        explaining why an earlier search of this turn served the user poorly;
+        the agent takes it into account when judging the new results.
+        """
         # Attempt 1 is the user's request, unchanged. A failure here propagates
         # exactly as it did before the agent existed.
         first_result = await self._search_service.search(request, context=context)
@@ -103,7 +114,9 @@ class JobSearchAgent:
 
         messages: list[BaseMessage] = [
             SystemMessage(content=JOB_SEARCH_REACT_SYSTEM_PROMPT),
-            HumanMessage(content=self._build_task(request, context, runs[0])),
+            HumanMessage(
+                content=self._build_task(request, context, runs[0], feedback)
+            ),
         ]
         llm_calls = 0
 
@@ -304,6 +317,7 @@ class JobSearchAgent:
         request: JobSearchRequest,
         context: JobSearchContext | None,
         first_run: _AttemptRun,
+        feedback: str | None = None,
     ) -> str:
         candidate_context = (
             context.model_dump_json(exclude_none=True)
@@ -311,13 +325,16 @@ class JobSearchAgent:
             else "{}"
         )
 
-        return JOB_SEARCH_REACT_TASK_TEMPLATE.format(
+        task = JOB_SEARCH_REACT_TASK_TEMPLATE.format(
             query=request.query,
             filters=self._format_filters(request.filters),
             candidate_context=candidate_context,
             extra_searches=self._max_searches - 1,
             observation=self._format_observation(first_run),
         )
+        if feedback:
+            task = f"{task}\n\n{JOB_SEARCH_FEEDBACK_TEMPLATE.format(feedback=feedback)}"
+        return task
 
     @staticmethod
     def _format_filters(filters: JobSearchFilters) -> str:

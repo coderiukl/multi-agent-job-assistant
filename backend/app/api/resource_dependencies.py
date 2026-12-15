@@ -14,6 +14,7 @@ from app.services.authorized_cv import (
 )
 from app.services.cv_lifecycle import CVDataLifecycleService
 from app.services.cv_tasks import AuthorizedCVTaskService
+from app.services.recommendation import AuthorizedRecommendationService
 
 
 def get_authorized_conversation_service(
@@ -51,6 +52,7 @@ def get_authorized_cv_processing_service(
         get_pdf_inspector,
         get_pdf_ocr_extractor,
         get_pdf_text_merger,
+        get_recommendation_run_service,
         get_storage_service,
     )
 
@@ -81,6 +83,7 @@ def get_authorized_cv_processing_service(
         profiles=repository,
         storage=storage,
         checkpointer=get_conversation_memory().checkpointer,
+        recommendation_runs=get_recommendation_run_service(),
     )
 
     return AuthorizedCVProcessingService(
@@ -112,6 +115,28 @@ def get_authorized_cv_task_service(
         retention_days=get_settings().cv_retention_days,
     )
 
+
+def get_authorized_recommendation_service(
+    user: CurrentUserDependency,
+) -> AuthorizedRecommendationService:
+    from app.api.dependencies import (
+        get_cv_repository,
+        get_job_session_factory,
+        get_recommendation_run_service,
+    )
+
+    return AuthorizedRecommendationService(
+        user_id=user.user_id,
+        runs=get_recommendation_run_service(),
+        ownership=OwnershipRepository(get_job_session_factory()),
+        cv_repository=get_cv_repository(),
+    )
+
+
+AuthorizedRecommendationServiceDependency = Annotated[
+    AuthorizedRecommendationService,
+    Depends(get_authorized_recommendation_service),
+]
 
 AuthorizedConversationServiceDependency = Annotated[
     AuthorizedConversationService,

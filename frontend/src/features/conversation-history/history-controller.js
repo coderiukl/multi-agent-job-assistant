@@ -131,7 +131,8 @@ export function createHistoryController({
       };
 
     return persistConversationSnapshot(state.threadId, {
-      messages: state.messages,
+      // The default greeting is not part of the conversation.
+      messages: state.messages.filter((message) => !message.placeholder),
       results: state.conversationResults,
       jobSearchSnapshot: state.jobSearchSnapshot,
       latestContext,

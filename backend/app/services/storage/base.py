@@ -18,6 +18,10 @@ class StorageService(Protocol):
         """Delete a stored file."""
         ...
 
+    async def get_stored(self, file_id: str) -> StoredFile | None:
+        """The stored file of a CV, or None when it no longer exists."""
+        ...
+
     async def delete_by_id(self, file_id: str) -> None:
         """Delete a stored CV when only its identifier is available."""
         ...

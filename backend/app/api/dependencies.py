@@ -1,3 +1,5 @@
+import logging
+import threading
 from functools import lru_cache
 from typing import Annotated
 
@@ -16,6 +18,12 @@ from app.agents import (
     JobMatchingAgent,
     JobSearchAgent,
 )
+from app.agents.candidate_profiler_agent import CandidateProfilerAgent
+from app.agents.final_recommendation_agent import FinalRecommendationAgent
+from app.agents.job_matching_agent import JobMatchReviewer
+from app.agents.orchestrator_agent import OrchestratorAgent
+from app.agents.reviewer_agent import ReviewerAgent
+from app.agents.supervisor_agent import SupervisorAgent
 from app.core.config import get_settings
 from app.database import (
     JobSessionFactory,
@@ -24,10 +32,15 @@ from app.database import (
 )
 from app.embeddings import EmbeddingFactory
 from app.graphs.conversation import ConversationNodes, build_conversation_graph
+from app.graphs.recommendation import RecommendationNodes, build_recommendation_graph
 from app.llm import LLMFactory
 from app.memory import ConversationMemory
 from app.repositories.cv import CVRepository, LocalJsonCVRepository
 from app.repositories.postgres_job_search import PostgresJobSearchRepository
+from app.repositories.recommendation_run import (
+    LocalJsonRecommendationRunRepository,
+    RecommendationRunRepository,
+)
 from app.services.career_advice import CareerAdviceService
 from app.services.conversation import ConversationIntentAnalyzer, ConversationService
 from app.services.cover_letter import CoverLetterService
@@ -43,8 +56,11 @@ from app.services.pdf import (
     PdfOcrExtractor,
     PdfTextMerger,
 )
+from app.services.recommendation import RecommendationRunService, StoredCVReparser
 from app.services.storage import LocalStorageService, StorageService
 from app.vectorstores import QdrantJobVectorIndex, create_qdrant_client
+
+logger = logging.getLogger(__name__)
 
 
 @lru_cache
@@ -203,6 +219,29 @@ def get_job_embeddings() -> Embeddings:
     return EmbeddingFactory.create(get_settings())
 
 
+def warm_up_job_embeddings() -> None:
+    """Load the embedding model ahead of the first job search.
+
+    The load runs in a daemon thread: it must delay neither start-up nor a
+    reload, and a failure only means the first search loads the model itself.
+    """
+    # Resolved here, before any request, so the thread and the vector index
+    # share one cached instance (lru_cache does not dedupe concurrent misses).
+    loader = getattr(get_job_embeddings(), "load", None)
+
+    if loader is None:
+        return
+
+    def load() -> None:
+        try:
+            loader()
+            logger.info("Job embedding model warmed up")
+        except Exception:
+            logger.exception("Job embedding model warm-up failed")
+
+    threading.Thread(target=load, name="job-embedding-warmup", daemon=True).start()
+
+
 @lru_cache
 def get_job_qdrant_client() -> AsyncQdrantClient:
     return create_qdrant_client(get_settings())
@@ -260,6 +299,12 @@ def get_job_search_agent() -> JobSearchAgent | None:
 
 
 async def close_job_search_resources() -> None:
+    if get_recommendation_run_service.cache_info().currsize:
+        await get_recommendation_run_service().close()
+    get_recommendation_run_service.cache_clear()
+    get_recommendation_graph.cache_clear()
+    get_recommendation_run_repository.cache_clear()
+
     get_conversation_graph.cache_clear()
 
     if get_conversation_memory.cache_info().currsize:
@@ -283,6 +328,7 @@ async def close_job_search_resources() -> None:
     get_cover_letter_agent.cache_clear()
 
     get_job_search_agent.cache_clear()
+    get_supervisor_agent.cache_clear()
     get_job_search_service.cache_clear()
     get_job_search_query_analyzer.cache_clear()
 
@@ -332,7 +378,19 @@ async def start_conversation_memory_resources() -> None:
 
 
 @lru_cache
+def get_supervisor_agent() -> SupervisorAgent:
+    settings = get_settings()
+    return SupervisorAgent(
+        llm=get_chat_model(),
+        mode=settings.multi_agent_supervisor_mode,
+        max_handoffs=settings.multi_agent_max_handoffs,
+        max_feedback_rounds=settings.multi_agent_max_feedback_rounds,
+    )
+
+
+@lru_cache
 def get_conversation_graph() -> CompiledStateGraph:
+    settings = get_settings()
     analyzer = ConversationIntentAnalyzer(llm=get_chat_model(), settings=get_settings())
     nodes = ConversationNodes(
         analyzer=analyzer,
@@ -346,6 +404,15 @@ def get_conversation_graph() -> CompiledStateGraph:
             get_settings().job_matching_workflow_timeout_seconds
         ),
         job_search_agent=get_job_search_agent(),
+        supervisor=get_supervisor_agent(),
+        match_reviewer=JobMatchReviewer(
+            llm=get_chat_model(),
+            timeout_seconds=settings.job_matching_request_timeout_seconds,
+        ),
+        feedback_enabled=settings.multi_agent_feedback_enabled,
+        low_fit_threshold=settings.multi_agent_low_fit_threshold,
+        max_feedback_rounds=settings.multi_agent_max_feedback_rounds,
+        cover_letter_revision_enabled=settings.multi_agent_cover_letter_revision,
     )
 
     return build_conversation_graph(
@@ -365,3 +432,80 @@ def get_conversation_service(graph: ConversationGraphDependency) -> Conversation
 ConversationServiceDependency = Annotated[
     ConversationService, Depends(get_conversation_service)
 ]
+
+
+# --------------------------------------------------------------------------
+# Job assistant workflow (Orchestrator + agents)
+# --------------------------------------------------------------------------
+@lru_cache
+def get_recommendation_run_repository() -> RecommendationRunRepository:
+    return LocalJsonRecommendationRunRepository(get_settings())
+
+
+def get_stored_cv_reparser() -> StoredCVReparser:
+    storage = get_storage_service()
+    processing = get_cv_processing_service(
+        ingestion_service=get_cv_ingestion_service(
+            storage_service=storage,
+            pdf_inspector=get_pdf_inspector(),
+            text_extractor=get_native_pdf_text_extractor(),
+            ocr_extractor=get_pdf_ocr_extractor(),
+            text_merger=get_pdf_text_merger(),
+        ),
+        parser_agent=get_cv_parser_agent(llm=get_chat_model()),
+        storage_service=storage,
+        cv_repository=get_cv_repository(),
+    )
+    return StoredCVReparser(storage=storage, processing=processing)
+
+
+@lru_cache
+def get_recommendation_graph() -> CompiledStateGraph:
+    settings = get_settings()
+    llm = get_chat_model()
+    nodes = RecommendationNodes(
+        cv_repository=get_cv_repository(),
+        cv_reparser=get_stored_cv_reparser(),
+        profiler=CandidateProfilerAgent(
+            llm=llm,
+            structured_output_method=settings.llm_structured_output_method,
+            timeout_seconds=settings.llm_timeout_seconds,
+        ),
+        job_search_service=get_job_search_service(),
+        job_search_agent=get_job_search_agent(),
+        matching_service=get_job_matching_service(),
+        reviewer=ReviewerAgent(
+            llm=llm,
+            mode=settings.recommendation_reviewer_mode,
+            timeout_seconds=settings.llm_timeout_seconds,
+        ),
+        final_agent=FinalRecommendationAgent(
+            llm=llm,
+            structured_output_method=settings.llm_structured_output_method,
+            timeout_seconds=max(settings.llm_timeout_seconds, 90.0),
+            max_jobs=settings.recommendation_max_matches,
+        ),
+        orchestrator=OrchestratorAgent(
+            llm=llm,
+            structured_output_method=settings.llm_structured_output_method,
+            timeout_seconds=settings.llm_timeout_seconds,
+        ),
+        cv_analyzer=get_cv_analysis_service(),
+        career_advisor=get_career_advice_service(),
+        cover_letter_writer=get_cover_letter_service(),
+        max_matches=settings.recommendation_max_matches,
+        min_usable_jds=settings.recommendation_min_usable_jds,
+        max_revisions=settings.recommendation_max_revisions,
+        search_page_size=settings.recommendation_search_page_size,
+        matching_timeout_seconds=settings.job_matching_workflow_timeout_seconds,
+    )
+    return build_recommendation_graph(nodes)
+
+
+@lru_cache
+def get_recommendation_run_service() -> RecommendationRunService:
+    return RecommendationRunService(
+        graph=get_recommendation_graph(),
+        repository=get_recommendation_run_repository(),
+        timeout_seconds=get_settings().recommendation_run_timeout_seconds,
+    )

@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from typing import Any
 
 from langchain_core.embeddings import Embeddings
@@ -20,52 +21,67 @@ class BgeM3Embeddings(Embeddings):
         expected_dimensions: int,
         enable_sparse: bool = True,
     ) -> None:
+        self._model_name = model_name
+        self._device = device
         self._batch_size = batch_size
+        self._max_length = max_length
+        self._cache_folder = cache_folder
+        self._expected_dimensions = expected_dimensions
+        self._enable_sparse = enable_sparse
         self._async_lock = asyncio.Lock()
 
-        # Imported lazily: sentence-transformers pulls in torch, which only the
-        # model-serving images install. Importing app.embeddings (e.g. for the
-        # types or the factory in tests/CI) must not require it.
-        from sentence_transformers import SentenceTransformer
-
-        self._model = SentenceTransformer(
-            model_name,
-            device=device,
-            cache_folder=cache_folder,
-        )
-
-        self._model.max_seq_length = max_length
-
-        actual_dimensions = self._model.get_embedding_dimension()
-
-        if actual_dimensions != expected_dimensions:
-            raise ValueError(
-                "Embedding dimension mismatch: "
-                f"expected {expected_dimensions}, "
-                f"received {actual_dimensions}."
-            )
-
+        # The weights take tens of seconds to load on CPU, so construction is
+        # cheap and load() runs on first use (or from a start-up warm-up).
+        # Wiring the conversation graph must not block a request on the model.
+        self._load_lock = threading.Lock()
+        self._model: Any = None
         self._sparse_linear: Any = None
         self._unused_token_ids: set[int] = set()
 
-        if enable_sparse:
-            self._load_sparse_head(
-                model_name=model_name,
-                cache_folder=cache_folder,
-                hidden_size=actual_dimensions,
-            )
-
     @property
     def sparse_enabled(self) -> bool:
-        return self._sparse_linear is not None
+        return self._enable_sparse
 
-    def _load_sparse_head(
-        self,
-        *,
-        model_name: str,
-        cache_folder: str,
-        hidden_size: int,
-    ) -> None:
+    def load(self) -> None:
+        """Load the model once; concurrent callers wait for the same load."""
+        if self._model is not None:
+            return
+
+        with self._load_lock:
+            if self._model is not None:
+                return
+
+            # Imported lazily: sentence-transformers pulls in torch, which only
+            # the model-serving images install. Importing app.embeddings (e.g.
+            # for the types or the factory in tests/CI) must not require it.
+            from sentence_transformers import SentenceTransformer
+
+            model = SentenceTransformer(
+                self._model_name,
+                device=self._device,
+                cache_folder=self._cache_folder,
+            )
+            model.max_seq_length = self._max_length
+
+            actual_dimensions = model.get_embedding_dimension()
+
+            if actual_dimensions != self._expected_dimensions:
+                raise ValueError(
+                    "Embedding dimension mismatch: "
+                    f"expected {self._expected_dimensions}, "
+                    f"received {actual_dimensions}."
+                )
+
+            # Published last: other threads treat a set _model as fully loaded.
+            if self._enable_sparse:
+                self._load_sparse_head(
+                    model=model,
+                    hidden_size=actual_dimensions,
+                )
+
+            self._model = model
+
+    def _load_sparse_head(self, *, model: Any, hidden_size: int) -> None:
         """Load BGE-M3's sparse head (Linear(hidden, 1)) shipped with the model.
 
         The sparse weight of a token is relu(W . h_token), computed on the same
@@ -76,17 +92,17 @@ class BgeM3Embeddings(Embeddings):
         from huggingface_hub import hf_hub_download
 
         path = hf_hub_download(
-            repo_id=model_name,
+            repo_id=self._model_name,
             filename=SPARSE_HEAD_FILENAME,
-            cache_dir=cache_folder,
+            cache_dir=self._cache_folder,
         )
         linear = torch.nn.Linear(hidden_size, 1)
         linear.load_state_dict(
             torch.load(path, map_location="cpu", weights_only=True)
         )
-        self._sparse_linear = linear.to(self._model.device).eval()
+        self._sparse_linear = linear.to(model.device).eval()
 
-        tokenizer = self._model.tokenizer
+        tokenizer = model.tokenizer
         self._unused_token_ids = {
             token_id
             for token_id in (
@@ -112,6 +128,7 @@ class BgeM3Embeddings(Embeddings):
             return []
 
         normalized_texts = self._normalize_texts(texts)
+        self.load()
 
         vectors = self._model.encode(
             normalized_texts,
@@ -129,7 +146,7 @@ class BgeM3Embeddings(Embeddings):
         return vectors[0]
 
     def embed_hybrid(self, texts: list[str]) -> list[HybridEmbedding]:
-        if self._sparse_linear is None:
+        if not self._enable_sparse:
             raise RuntimeError("The BGE-M3 sparse head is disabled.")
 
         if not texts:
@@ -138,6 +155,7 @@ class BgeM3Embeddings(Embeddings):
         import torch
 
         normalized_texts = self._normalize_texts(texts)
+        self.load()
         results: list[HybridEmbedding] = []
 
         for start in range(0, len(normalized_texts), self._batch_size):

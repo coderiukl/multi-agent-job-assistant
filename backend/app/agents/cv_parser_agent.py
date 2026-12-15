@@ -3,6 +3,8 @@ from typing import Any
 
 from langchain_core.exceptions import OutputParserException
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import HumanMessage
+from langchain_core.prompt_values import ChatPromptValue
 from pydantic import ValidationError
 
 from app.core.config import Settings
@@ -12,7 +14,7 @@ from app.core.exceptions import (
     FileValidationException,
     StructuredOutputException,
 )
-from app.prompts.cv_parser import CV_PARSER_PROMPT
+from app.prompts.cv_parser import CV_PARSER_FEEDBACK, CV_PARSER_PROMPT
 from app.schemas.cv_profile import CVProfile
 
 logger = logging.getLogger(__name__)
@@ -25,7 +27,9 @@ class CVParserAgent:
             method=settings.llm_structured_output_method
         )
 
-    async def parse(self, cv_text: str) -> CVProfile:
+    async def parse(self, cv_text: str, *, feedback: str | None = None) -> CVProfile:
+        """Extract a CVProfile. ``feedback`` is the Reviewer Agent's note on
+        what an earlier extraction of the same CV missed."""
         normalized_text = cv_text.strip()
 
         if not normalized_text:
@@ -43,6 +47,13 @@ class CVParserAgent:
             )
 
         prompt_value = CV_PARSER_PROMPT.invoke({"cv_text": normalized_text})
+        if feedback:
+            prompt_value = ChatPromptValue(
+                messages=[
+                    *prompt_value.to_messages(),
+                    HumanMessage(content=CV_PARSER_FEEDBACK.format(feedback=feedback)),
+                ]
+            )
 
         for attempt in range(2):
             try:
