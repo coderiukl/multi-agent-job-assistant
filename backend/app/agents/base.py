@@ -21,6 +21,7 @@ from then on, so a turn always ends. Every step records who decided it
 
 import asyncio
 import logging
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,6 +36,7 @@ from langchain_core.messages import (
 )
 from pydantic import BaseModel, ValidationError
 
+from app.core.agent_trace import fmt_args, short, trace
 from app.schemas.agent_protocol import DecisionSource
 
 logger = logging.getLogger(__name__)
@@ -131,6 +133,26 @@ async def run_tool_loop(
     steps: list[LoopStep] = []
     use_llm = llm is not None
     llm_calls = 0
+    started = time.perf_counter()
+    trace(
+        agent_name,
+        "LOOP > bắt đầu lượt (tối đa %d bước, %s) | nhiệm vụ: %s",
+        max_steps,
+        "có LLM" if use_llm else "không có LLM, luật quyết định",
+        short(task),
+    )
+
+    def finish(outcome: LoopOutcome) -> LoopOutcome:
+        trace(
+            agent_name,
+            "LOOP < kết thúc lượt bằng %s %s (%d bước, %d lần gọi LLM, %.1fs)",
+            outcome.action,
+            fmt_args(outcome.steps[-1].args if outcome.steps else {}),
+            len(outcome.steps),
+            outcome.llm_calls,
+            time.perf_counter() - started,
+        )
+        return outcome
 
     for index in range(max_steps):
         available = list(tools())
@@ -142,13 +164,16 @@ async def run_tool_loop(
 
         choice: tuple[str, BaseModel, str] | None = None
         source = DecisionSource.POLICY
+        decided_in = 0.0
         # The LLM decides only when there is a real choice.
         if use_llm and len(available) >= min_choices:
             assert llm is not None
             llm_calls += 1
+            asked = time.perf_counter()
             choice = await _ask_llm(
                 llm, messages, available, timeout_seconds, agent_name
             )
+            decided_in = time.perf_counter() - asked
             if choice is None:
                 use_llm = False
                 source = DecisionSource.FALLBACK
@@ -165,16 +190,28 @@ async def run_tool_loop(
 
         spec = by_name[name]
         arguments = args.model_dump(mode="json")
+        trace(
+            agent_name,
+            "LOOP   bước %d/%d | %s chọn %s%s %s | lựa chọn: %s",
+            index + 1,
+            max_steps,
+            _DECIDER[source],
+            name,
+            f" ({decided_in:.1f}s)" if source is DecisionSource.LLM else "",
+            fmt_args(arguments),
+            ", ".join(by_name),
+        )
         if spec.terminal:
             rejection = _check(spec, args)
             if rejection is None:
                 steps.append(LoopStep(name, arguments, source))
-                return LoopOutcome(
-                    action=name, args=args, steps=steps, llm_calls=llm_calls
+                return finish(
+                    LoopOutcome(action=name, args=args, steps=steps, llm_calls=llm_calls)
                 )
             if call_id is None:
                 raise RuntimeError(f"{agent_name} policy chose a rejected {name}.")
             observation = f"Rejected: {rejection}"
+            trace(agent_name, "LOOP     -> bị từ chối: %s", short(rejection))
             steps.append(LoopStep(name, arguments, source, observation))
             messages.append(ToolMessage(content=observation, tool_call_id=call_id))
             if index < max_steps - 1:
@@ -186,13 +223,22 @@ async def run_tool_loop(
             steps.append(
                 LoopStep(name, args.model_dump(mode="json"), DecisionSource.FALLBACK)
             )
-            return LoopOutcome(action=name, args=args, steps=steps, llm_calls=llm_calls)
+            return finish(
+                LoopOutcome(action=name, args=args, steps=steps, llm_calls=llm_calls)
+            )
 
         assert spec.run is not None
+        acted = time.perf_counter()
         try:
             observation = await spec.run(args)
         except ActionRejected as exc:
             observation = f"Rejected: {exc}"
+        trace(
+            agent_name,
+            "LOOP     -> quan sát (%.1fs): %s",
+            time.perf_counter() - acted,
+            short(observation),
+        )
         steps.append(LoopStep(name, arguments, source, observation))
 
         if call_id is not None:
@@ -202,6 +248,14 @@ async def run_tool_loop(
             messages.append(HumanMessage(content=f"[{name}] {observation}"))
 
     raise RuntimeError(f"{agent_name} ended without a terminal action.")
+
+
+# Who chose a step, as the trace shows it.
+_DECIDER: dict[DecisionSource, str] = {
+    DecisionSource.LLM: "LLM",
+    DecisionSource.POLICY: "luật (policy)",
+    DecisionSource.FALLBACK: "luật (fallback do LLM lỗi)",
+}
 
 
 def _check(spec: ToolSpec, args: BaseModel) -> str | None:
@@ -235,9 +289,20 @@ async def _ask_llm(
             "Agent LLM decision failed; the rules decide",
             extra={"agent": agent_name, "error_type": type(exc).__name__},
         )
+        trace(
+            agent_name,
+            "LOOP     LLM lỗi (%s: %s); luật quyết định phần còn lại của lượt",
+            type(exc).__name__,
+            short(exc, 160),
+        )
         return None
 
     if not isinstance(response, AIMessage) or not response.tool_calls:
+        trace(
+            agent_name,
+            "LOOP     LLM trả lời không kèm tool call; luật quyết định: %s",
+            short(getattr(response, "content", "")),
+        )
         return None
     call = response.tool_calls[0]
     spec = by_name.get(call.get("name") or "")
@@ -249,7 +314,13 @@ async def _ask_llm(
         return None
     try:
         args = spec.schema.model_validate(call.get("args") or {})
-    except ValidationError:
+    except ValidationError as exc:
+        trace(
+            agent_name,
+            "LOOP     LLM gọi %s với tham số sai (%d lỗi); luật quyết định",
+            spec.name,
+            exc.error_count(),
+        )
         return None
 
     call_id = call.get("id") or f"{spec.name}-{len(messages)}"

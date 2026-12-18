@@ -12,6 +12,7 @@ from app.graphs.recommendation.routing import (
     route_from_orchestrator,
 )
 from app.graphs.recommendation.state import RecommendationState
+from app.graphs.recommendation.tracing import traced
 
 # A full plan is about 12 node runs; each feedback round or agent request
 # adds up to 10 more. Agent-to-agent questions run inside a node.
@@ -19,30 +20,19 @@ RECURSION_LIMIT = 150
 
 
 def build_recommendation_graph(nodes: RecommendationNodes) -> CompiledStateGraph:
-    """Multi-agent job assistant workflow.
-
-    START -> orchestrator (analyse the request, plan, decide) -> {cv_agent |
-    job_search | matching | career_advisor | cover_letter | reviewer}
-    worker -> orchestrator -> ...                      (every report)
-    reviewer -> cv_agent | job_search | matching | cover_letter  (feedback)
-    reviewer -> orchestrator                           (quality ok)
-    orchestrator -> compose_answer -> END              (finish)
-
-    Inside a worker node, agents consult each other directly (the Matching
-    Agent and the Cover Letter Writer ask the CV Agent, the Career Advisor
-    asks the Job Search Agent); those questions and answers are posted to
-    the shared message log as well.
-    """
+    
     graph = StateGraph(RecommendationState)
 
-    graph.add_node(ORCHESTRATOR_NODE, nodes.orchestrate)
-    graph.add_node("cv_agent", nodes.cv_agent)
-    graph.add_node("job_search", nodes.search_jobs)
-    graph.add_node("matching", nodes.match_jobs)
-    graph.add_node("career_advisor", nodes.advise_career)
-    graph.add_node("cover_letter", nodes.write_cover_letter)
-    graph.add_node("reviewer", nodes.review)
-    graph.add_node(FINAL_NODE, nodes.compose_answer)
+    # Each node is wrapped so the console shows when it runs, what it
+    # changed in the state and who acts next (see tracing.py).
+    graph.add_node(ORCHESTRATOR_NODE, traced(ORCHESTRATOR_NODE, nodes.orchestrate))
+    graph.add_node("cv_agent", traced("cv_agent", nodes.cv_agent))
+    graph.add_node("job_search", traced("job_search", nodes.search_jobs))
+    graph.add_node("matching", traced("matching", nodes.match_jobs))
+    graph.add_node("career_advisor", traced("career_advisor", nodes.advise_career))
+    graph.add_node("cover_letter", traced("cover_letter", nodes.write_cover_letter))
+    graph.add_node("reviewer", traced("reviewer", nodes.review))
+    graph.add_node(FINAL_NODE, traced(FINAL_NODE, nodes.compose_answer))
 
     graph.add_edge(START, ORCHESTRATOR_NODE)
     graph.add_conditional_edges(

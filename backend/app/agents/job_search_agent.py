@@ -35,6 +35,8 @@ from langchain_core.messages import (
 from langchain_core.runnables import Runnable
 from pydantic import ValidationError
 
+from app.core.agent_trace import fmt_args, short
+from app.core.agent_trace import trace as agent_trace
 from app.prompts.job_search_agent import (
     JOB_SEARCH_FEEDBACK_TEMPLATE,
     JOB_SEARCH_REACT_SYSTEM_PROMPT,
@@ -52,6 +54,7 @@ from app.schemas.job_search_context import JobSearchContext
 from app.schemas.recommendation import SkillDemand
 
 LOGGER = logging.getLogger(__name__)
+AGENT = "job_search_agent"
 
 OBSERVATION_LIMIT = 8
 OBSERVED_SKILLS_LIMIT = 6
@@ -147,6 +150,14 @@ class JobSearchAgent:
         (from the Matching Agent, the Reviewer or the user's critique); the
         agent takes it into account when judging the new results.
         """
+        agent_trace(
+            AGENT,
+            "LOOP > bắt đầu lượt (tối đa %d lần tìm) | query=%r filters=%s%s",
+            self._max_searches,
+            request.query,
+            self._format_filters(request.filters),
+            f" | phản hồi cần xét: {short(feedback)}" if feedback else "",
+        )
         # Attempt 1 is the user's request, unchanged. A failure here propagates
         # exactly as it did before the agent existed.
         first_result = await self._search_service.search(request, context=context)
@@ -179,6 +190,10 @@ class JobSearchAgent:
             llm_calls += 1
 
             if not isinstance(response, AIMessage) or not response.tool_calls:
+                agent_trace(
+                    AGENT,
+                    "LOOP     LLM không gọi tool nào; dùng luật chọn lần tìm",
+                )
                 return self._fallback(
                     runs, JobSearchStopReason.AGENT_STOPPED, llm_calls
                 )
@@ -190,6 +205,14 @@ class JobSearchAgent:
                 call_id = call.get("id") or ""
                 name = call.get("name")
                 args = call.get("args") or {}
+                agent_trace(
+                    AGENT,
+                    "LOOP   quyết định %d/%d | LLM chọn %s %s",
+                    llm_calls,
+                    self._max_searches,
+                    name,
+                    fmt_args(args),
+                )
 
                 if name == FinishSearch.__name__:
                     try:
@@ -212,6 +235,8 @@ class JobSearchAgent:
                 else:
                     content = f"Unknown tool {name!r}."
 
+                if name != SearchJobs.__name__:
+                    agent_trace(AGENT, "LOOP     -> %s", short(content))
                 messages.append(ToolMessage(content=content, tool_call_id=call_id))
 
             if finish is not None:
@@ -234,6 +259,7 @@ class JobSearchAgent:
         runs: list[_AttemptRun],
     ) -> str:
         if len(runs) >= self._max_searches:
+            agent_trace(AGENT, "LOOP     -> hết lượt tìm, phải FinishSearch")
             return "Search budget used up. Call FinishSearch now."
 
         try:
@@ -242,10 +268,16 @@ class JobSearchAgent:
                 request, runs[0].record.filters, action
             )
         except (ValidationError, ValueError) as exc:
+            agent_trace(AGENT, "LOOP     -> tham số SearchJobs sai (%s)", type(exc).__name__)
             return f"Invalid SearchJobs arguments: {exc.__class__.__name__}."
 
         for run in runs:
             if self._same_search(run.request, refined_request):
+                agent_trace(
+                    AGENT,
+                    "LOOP     -> bị từ chối: trùng với lần tìm %d",
+                    run.record.attempt,
+                )
                 return (
                     f"This is the same search as attempt {run.record.attempt}. "
                     "Change something else or call FinishSearch."
@@ -261,6 +293,12 @@ class JobSearchAgent:
             LOGGER.warning(
                 "Job search agent attempt failed",
                 extra={"attempt": attempt_number, "error_type": type(exc).__name__},
+            )
+            agent_trace(
+                AGENT,
+                "LOOP     -> lần tìm %d lỗi (%s)",
+                attempt_number,
+                type(exc).__name__,
             )
             runs.append(
                 _AttemptRun(
@@ -338,6 +376,19 @@ class JobSearchAgent:
         *,
         rationale: str | None,
     ) -> _AttemptRun:
+        agent_trace(
+            AGENT,
+            "LOOP     -> lần tìm %d: query=%r filters=%s => %d tin khớp, trả về %d%s%s",
+            attempt,
+            request.query,
+            JobSearchAgent._format_filters(result.applied_filters or request.filters),
+            result.total,
+            len(result.items),
+            f" | top: {short('; '.join(hit.job.title for hit in result.items[:3]), 160)}"
+            if result.items
+            else "",
+            f" | lý do: {short(rationale, 160)}" if rationale else "",
+        )
         return _AttemptRun(
             record=JobSearchAttempt(
                 attempt=attempt,
@@ -455,6 +506,15 @@ class JobSearchAgent:
             llm_calls=llm_calls,
         )
 
+        agent_trace(
+            AGENT,
+            "LOOP < kết thúc lượt: chọn lần tìm %d/%d (%s, %d lần gọi LLM)%s",
+            trace.selected_attempt,
+            len(runs),
+            stop_reason.value,
+            llm_calls,
+            f" | lý do: {short(reason, 160)}" if reason else "",
+        )
         LOGGER.info(
             "Job search agent completed",
             extra={

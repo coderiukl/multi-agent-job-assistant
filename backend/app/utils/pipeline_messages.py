@@ -8,6 +8,7 @@ and is returned as the node's state update.
 from collections.abc import Iterable, Sequence
 from typing import Any
 
+from app.core.agent_trace import label, short, trace
 from app.schemas.agent_protocol import MessageKind, ReportStatus
 from app.schemas.recommendation import PipelineAgent, PipelineMessage
 
@@ -47,6 +48,16 @@ class PipelineOutbox:
             data=data or {},
         )
         self.messages.append(message)
+        trace(
+            sender,
+            "MSG  #%d -> %s [%s%s]%s %s",
+            message.seq,
+            label(receiver).strip(),
+            message.kind.value,
+            f"/{message.status.value}" if message.status else "",
+            f" (trả lời #{reply_to})" if reply_to else "",
+            short(message.content),
+        )
         return message
 
     def update(self) -> dict[str, Any]:

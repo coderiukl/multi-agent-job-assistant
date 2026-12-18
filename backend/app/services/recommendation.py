@@ -12,6 +12,7 @@ persisted per user.
 
 import asyncio
 import logging
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -19,6 +20,7 @@ from uuid import UUID, uuid4
 
 from langgraph.graph.state import CompiledStateGraph
 
+from app.core.agent_trace import short, trace
 from app.core.exceptions import AppException, ResourceNotFoundException
 from app.graphs.recommendation import RECURSION_LIMIT
 from app.repositories.cv import CVRepository
@@ -437,6 +439,15 @@ class RecommendationRunService:
             "approved_letters": live.approved_letters or [],
         }
         self._set(live, status=RecommendationRunStatus.RUNNING)
+        started = time.perf_counter()
+        trace(
+            "run",
+            "RUN  ===== bắt đầu run %s | CV: %s | %d lượt hội thoại trước | tin nhắn: %s",
+            run.run_id,
+            run.cv_id or "không có",
+            len(live.history or []),
+            short(run.message),
+        )
         try:
             async with asyncio.timeout(self._timeout_seconds):
                 async for values in self._graph.astream(
@@ -476,6 +487,13 @@ class RecommendationRunService:
                 "Không thể trả lời tin nhắn này. Vui lòng thử lại sau.",
             )
 
+        trace(
+            "run",
+            "RUN  ===== kết thúc run %s: %s sau %.1fs",
+            run.run_id,
+            getattr(live.data.status, "value", live.data.status),
+            time.perf_counter() - started,
+        )
         if await self._persist(live):
             self._live.pop(run.run_id, None)
 

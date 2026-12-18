@@ -1,25 +1,3 @@
-"""Matching Agent: a fit evaluation the user can trust.
-
-Goal: score the CV against each job from evidence, and make sure a low score
-is not caused by evidence the scorer missed or by jobs that never fit.
-
-Its turn:
-    score the jobs that need it (tool: JobMatchScorer, concurrently)
-    -> observe scores and the requirements counted as missing
-    -> decide (LLM):
-         AskCVAgent(job, requirement)  query the CV Agent; when it finds
-                                       evidence the job is scored again
-         RequestNewSearch(query)       feedback to the Job Search Agent: these
-                                       jobs fit poorly, look for others
-         FinishMatching                keep the results (and answer the
-                                       user's critique, if any)
-    -> observe -> decide again (bounded).
-
-When the user disputes a score ("tôi có Docker mà"), the agent checks the
-claim with the CV Agent and accepts it (score updated) or rejects it with
-the evidence, instead of simply agreeing.
-"""
-
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence

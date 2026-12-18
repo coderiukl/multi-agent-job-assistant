@@ -270,14 +270,14 @@ class CVAgent:
     # ------------------------------------------------------------------
     async def load(self, cv_id: str, current: CVProfile | None) -> tuple[CVProfile, str]:
         if current is not None:
-            return current, "state"
+            return current, "state" # Có sẵn trong state thì dùng
         profile = await self._cv_repository.get(cv_id)
         if profile is not None:
-            return profile, "upload"
+            return profile, "upload" # Đọc trong DB
         if self._reparser is not None:
-            profile = await self._reparser.reparse(cv_id, feedback=None)
+            profile = await self._reparser.reparse(cv_id, feedback=None) 
             if profile is not None:
-                return profile, "file"
+                return profile, "file" # Parse lại file gốc
         from app.core.exceptions import ResourceNotFoundException
 
         raise ResourceNotFoundException(resource="CV profile", identifier=cv_id)

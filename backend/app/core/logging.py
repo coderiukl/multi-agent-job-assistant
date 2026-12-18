@@ -96,6 +96,12 @@ def configure_logging(settings: Settings) -> None:
             "json": {
                 "()": JsonFormatter,
             },
+            # Trace of the agents (app.core.agent_trace): plain text in
+            # every LOG_FORMAT, so the workflow reads top to bottom.
+            "agent_trace": {
+                "format": "%(asctime)s | %(message)s",
+                "datefmt": "%H:%M:%S",
+            },
         },
         "handlers": {
             "default": {
@@ -103,6 +109,11 @@ def configure_logging(settings: Settings) -> None:
                 "stream": "ext://sys.stdout",
                 "formatter": formatter_name,
                 "filters": ["request_context"],
+            },
+            "agent_trace": {
+                "class": "logging.StreamHandler",
+                "stream": "ext://sys.stdout",
+                "formatter": "agent_trace",
             },
         },
         "root": {
@@ -113,6 +124,12 @@ def configure_logging(settings: Settings) -> None:
             "uvicorn.error": {
                 "level": settings.log_level,
                 "handlers": ["default"],
+                "propagate": False,
+            },
+            # Nhật ký vận hành của các agent (bước, quyết định, tin nhắn).
+            "app.agents.trace": {
+                "level": "INFO",
+                "handlers": ["agent_trace"],
                 "propagate": False,
             },
             # Request access log sẽ do middleware quản lý.
